@@ -1,0 +1,32 @@
+# --- the 500 MB sample log must NEVER enter a build context ---
+Data/
+*.log
+
+# build outputs
+build/
+build-*/
+out/
+cmake-build-*/
+**/CMakeFiles/
+**/CMakeCache.txt
+*.o
+*.a
+*.so
+*.exe
+*.pdb
+*.obj
+
+# vcs / editor / ide
+.git/
+.gitignore
+.github/
+.idea/
+.vscode/
+*.swp
+
+# docs and local artifacts (not needed to compile)
+Doc/
+*.db
+*.sqlite
+*.sqlite3
+result.csv

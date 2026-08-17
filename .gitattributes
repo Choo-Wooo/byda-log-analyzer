@@ -1,0 +1,18 @@
+# Normalize line endings: the server is built in WSL/Linux while the GUI is built
+# on Windows, so committing CRLF would produce spurious diffs and can break shell
+# scripts executed inside the Linux containers.
+* text=auto eol=lf
+
+# Windows-only sources may keep CRLF locally; git still stores LF.
+*.sln    text eol=crlf
+*.vcxproj text eol=crlf
+
+# Never touch binary content
+*.png  binary
+*.jpg  binary
+*.exe  binary
+*.dll  binary
+*.db   binary
+
+# Shell scripts must stay LF or they will not run in the containers.
+*.sh text eol=lf

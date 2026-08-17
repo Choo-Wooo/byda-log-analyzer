@@ -1,0 +1,46 @@
+# BYDA large-log analysis system.
+#
+#   docker compose up --build            -> starts ONLY the server
+#   docker compose --profile test run --rm byda-client
+#                                        -> builds + runs the headless CLI client
+#                                           against the running server
+#
+# The 500 MB Data/ directory is bind-mounted read-only into the client; it is
+# never copied into an image (see .dockerignore).
+
+services:
+  byda-server:
+    build:
+      context: .
+      dockerfile: Server/docker/Dockerfile
+    image: byda-server:latest
+    container_name: byda-server
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+    volumes:
+      - byda-db:/var/lib/byda
+    networks:
+      - byda-net
+
+  byda-client:
+    profiles: ["test"]
+    build:
+      context: .
+      dockerfile: Client/docker/Dockerfile
+    image: byda-client:latest
+    depends_on:
+      byda-server:
+        condition: service_healthy
+    volumes:
+      - ./Data:/data:ro          # 500 MB sample log, read-only
+      - ./out:/out               # result.csv is written back to the host
+    networks:
+      - byda-net
+
+networks:
+  byda-net:
+    driver: bridge
+
+volumes:
+  byda-db:
