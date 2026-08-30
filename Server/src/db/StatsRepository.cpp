@@ -18,10 +18,12 @@ void bindI64(sqlite3_stmt* st, int idx, std::uint64_t v) {
 
 } // namespace
 
+// SQLite tuning. The two numbers that matter are documented where they are set;
+// both are chosen against the 50 MB memory budget, not by habit.
 void StatsRepository::applyPragmas() {
     // cache_size = -2000 pins SQLite's page cache to 2 MB.
     // Without it the cache can grow tens of MB and break the 50 MB budget.
-    execOrThrow(db_.get(),
+    execOrThrow(_db.get(),
                 "PRAGMA journal_mode = WAL;"
                 "PRAGMA synchronous  = NORMAL;"
                 "PRAGMA cache_size   = -2000;"
@@ -31,47 +33,59 @@ void StatsRepository::applyPragmas() {
 }
 
 void StatsRepository::ensureSchema() {
-    execOrThrow(db_.get(), kSchemaSql);
+    execOrThrow(_db.get(), SCHEMA_SQL);
 
-    StmtHandle st = prepare(db_.get(), "PRAGMA user_version;");
+    stmt_handle_t st = prepare(_db.get(), "PRAGMA user_version;");
     int current = 0;
     if (::sqlite3_step(st.get()) == SQLITE_ROW) current = ::sqlite3_column_int(st.get(), 0);
-    if (current < kSchemaVersion) {
-        const std::string sql = "PRAGMA user_version = " + std::to_string(kSchemaVersion) + ";";
-        execOrThrow(db_.get(), sql.c_str());
+    if (current > 0 && current < SCHEMA_VERSION) {
+        // SQLite 는 CHECK 제약을 테이블 재작성 없이 바꿀 수 없다. 기존 파일을 조용히
+        // 재작성하지 않고, 무엇이 제한되는지 명시적으로 알린다.
+        Logger::instance().warn("db", "schema_outdated",
+                                "database schema v" + std::to_string(current) +
+                                " < v" + std::to_string(SCHEMA_VERSION) +
+                                ": CANCELLED/TIMEOUT 상태의 run 은 기록되지 않는다. "
+                                "새 DB 파일을 사용하면 해소된다.");
+    }
+    if (current < SCHEMA_VERSION) {
+        const std::string sql = "PRAGMA user_version = " + std::to_string(SCHEMA_VERSION) + ";";
+        execOrThrow(_db.get(), sql.c_str());
     }
 }
 
 bool StatsRepository::open(const std::string& path) {
+    std::lock_guard<std::mutex> lk(_mu);
     try {
-        db_ = openDatabase(path);
+        _db = openDatabase(path);
         applyPragmas();
         ensureSchema();
         Logger::instance().info("SQLite ready: " + path);
         return true;
     } catch (const DbError& e) {
-        lastError_ = e.what();
-        db_.reset();
+        _lastError = e.what();
+        _db.reset();
         Logger::instance().warn(std::string("SQLite disabled (analysis unaffected): ") + e.what());
         return false;
     } catch (const std::exception& e) {
-        lastError_ = e.what();
-        db_.reset();
+        _lastError = e.what();
+        _db.reset();
         Logger::instance().warn(std::string("SQLite disabled: ") + e.what());
         return false;
     }
 }
 
-bool StatsRepository::persist(const RunInfo& run, const StatsCollector& stats,
+bool StatsRepository::persist(const run_info& run, const StatsCollector& stats,
                               std::int64_t& runIdOut) {
     runIdOut = -1;
-    if (!db_) return false;
+    // Whole transaction under one lock: see the class comment in the header.
+    std::lock_guard<std::mutex> lk(_mu);
+    if (!_db) return false;
 
     try {
-        Transaction tx(db_.get());
+        Transaction tx(_db.get());
 
         {
-            StmtHandle st = prepare(db_.get(),
+            stmt_handle_t st = prepare(_db.get(),
                 "INSERT INTO runs(started_at,finished_at,status,client_addr,source_name,"
                 "source_bytes,received_bytes,total_lines,valid_lines,anomaly_lines,"
                 "duration_ms,peak_rss_kb,server_version) "
@@ -90,14 +104,14 @@ bool StatsRepository::persist(const RunInfo& run, const StatsCollector& stats,
             bindI64 (st.get(),12, run.peakRssKb);
             bindText(st.get(),13, run.serverVersion);
             if (::sqlite3_step(st.get()) != SQLITE_DONE) {
-                throw DbError(::sqlite3_errcode(db_.get()), ::sqlite3_errmsg(db_.get()));
+                throw DbError(::sqlite3_errcode(_db.get()), ::sqlite3_errmsg(_db.get()));
             }
         }
-        const std::int64_t runId = ::sqlite3_last_insert_rowid(db_.get());
+        const std::int64_t runId = ::sqlite3_last_insert_rowid(_db.get());
 
         // ---- task 1: module x hour ----
         {
-            StmtHandle st = prepare(db_.get(),
+            stmt_handle_t st = prepare(_db.get(),
                 "INSERT INTO module_hourly(run_id,bucket_utc,module,line_count) VALUES(?,?,?,?)");
             for (const auto& kv : stats.moduleHourly()) {
                 const std::string& k = kv.first;         // "date|HH|module"
@@ -114,17 +128,17 @@ bool StatsRepository::persist(const RunInfo& run, const StatsCollector& stats,
                 bindText(st.get(), 3, module);
                 bindI64 (st.get(), 4, kv.second);
                 if (::sqlite3_step(st.get()) != SQLITE_DONE) {
-                    throw DbError(::sqlite3_errcode(db_.get()), ::sqlite3_errmsg(db_.get()));
+                    throw DbError(::sqlite3_errcode(_db.get()), ::sqlite3_errmsg(_db.get()));
                 }
             }
         }
 
         // ---- task 2: speed stats (Welford state kept so runs stay mergeable) ----
         {
-            StmtHandle st = prepare(db_.get(),
+            stmt_handle_t st = prepare(_db.get(),
                 "INSERT INTO speed_hourly(run_id,bucket_utc,sample_count,mean_spd,m2_spd,"
                 "min_spd,max_spd,outlier_count) VALUES(?,?,?,?,?,?,?,?)");
-            auto insertW = [&](const std::string& bucket, const Welford& w) {
+            auto insertW = [&](const std::string& bucket, const welford& w) {
                 ::sqlite3_reset(st.get());
                 ::sqlite3_clear_bindings(st.get());
                 ::sqlite3_bind_int64 (st.get(), 1, runId);
@@ -138,7 +152,7 @@ bool StatsRepository::persist(const RunInfo& run, const StatsCollector& stats,
                 }
                 bindI64(st.get(), 8, w.outliers);
                 if (::sqlite3_step(st.get()) != SQLITE_DONE) {
-                    throw DbError(::sqlite3_errcode(db_.get()), ::sqlite3_errmsg(db_.get()));
+                    throw DbError(::sqlite3_errcode(_db.get()), ::sqlite3_errmsg(_db.get()));
                 }
             };
             insertW(std::string(), stats.speedTotal());     // '' == whole-run row
@@ -147,20 +161,20 @@ bool StatsRepository::persist(const RunInfo& run, const StatsCollector& stats,
 
         // ---- anomalies: pattern dictionary + per-run events ----
         {
-            StmtHandle up = prepare(db_.get(),
+            stmt_handle_t up = prepare(_db.get(),
                 "INSERT INTO anomaly_patterns(fingerprint,category,error_code,module,sample_text,"
                 "sample_truncated,first_seen_at,last_seen_at,total_hits) VALUES(?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(fingerprint) DO UPDATE SET "
                 "  last_seen_at = excluded.last_seen_at,"
                 "  total_hits   = total_hits + excluded.total_hits");
-            StmtHandle sel = prepare(db_.get(),
+            stmt_handle_t sel = prepare(_db.get(),
                 "SELECT pattern_id FROM anomaly_patterns WHERE fingerprint = ?");
-            StmtHandle ev = prepare(db_.get(),
+            stmt_handle_t ev = prepare(_db.get(),
                 "INSERT INTO anomaly_events(run_id,pattern_id,hit_count,first_line_no,"
                 "last_line_no,first_byte_off,log_ts) VALUES(?,?,?,?,?,?,?)");
 
             for (const auto& kv : stats.anomalies()) {
-                const AnomalyAccum& a = kv.second;
+                const anomaly_accum& a = kv.second;
 
                 ::sqlite3_reset(up.get());
                 ::sqlite3_clear_bindings(up.get());
@@ -175,7 +189,7 @@ bool StatsRepository::persist(const RunInfo& run, const StatsCollector& stats,
                 bindText(up.get(), 8, run.finishedAt);
                 bindI64 (up.get(), 9, a.hits);
                 if (::sqlite3_step(up.get()) != SQLITE_DONE) {
-                    throw DbError(::sqlite3_errcode(db_.get()), ::sqlite3_errmsg(db_.get()));
+                    throw DbError(::sqlite3_errcode(_db.get()), ::sqlite3_errmsg(_db.get()));
                 }
 
                 ::sqlite3_reset(sel.get());
@@ -198,25 +212,25 @@ bool StatsRepository::persist(const RunInfo& run, const StatsCollector& stats,
                 if (a.logTs.empty()) ::sqlite3_bind_null(ev.get(), 7);
                 else                 bindText(ev.get(), 7, a.logTs);
                 if (::sqlite3_step(ev.get()) != SQLITE_DONE) {
-                    throw DbError(::sqlite3_errcode(db_.get()), ::sqlite3_errmsg(db_.get()));
+                    throw DbError(::sqlite3_errcode(_db.get()), ::sqlite3_errmsg(_db.get()));
                 }
             }
         }
 
         // ---- parse error histogram ----
         {
-            StmtHandle st = prepare(db_.get(),
+            stmt_handle_t st = prepare(_db.get(),
                 "INSERT INTO parse_errors(run_id,error_code,count) VALUES(?,?,?)");
             const auto& counts = stats.errorCounts();
-            for (std::size_t i = 0; i < kParseErrorCount; ++i) {
+            for (std::size_t i = 0; i < PARSE_ERROR_COUNT; ++i) {
                 if (counts[i] == 0) continue;
                 ::sqlite3_reset(st.get());
                 ::sqlite3_clear_bindings(st.get());
                 ::sqlite3_bind_int64(st.get(), 1, runId);
-                bindText(st.get(), 2, std::string(toString(static_cast<ParseError>(i))));
+                bindText(st.get(), 2, std::string(toString(static_cast<parse_error>(i))));
                 bindI64 (st.get(), 3, counts[i]);
                 if (::sqlite3_step(st.get()) != SQLITE_DONE) {
-                    throw DbError(::sqlite3_errcode(db_.get()), ::sqlite3_errmsg(db_.get()));
+                    throw DbError(::sqlite3_errcode(_db.get()), ::sqlite3_errmsg(_db.get()));
                 }
             }
         }
@@ -225,7 +239,7 @@ bool StatsRepository::persist(const RunInfo& run, const StatsCollector& stats,
         runIdOut = runId;
         return true;
     } catch (const std::exception& e) {
-        lastError_ = e.what();
+        _lastError = e.what();
         Logger::instance().warn(std::string("DB persist failed (result unaffected): ") + e.what());
         return false;   // Transaction dtor already rolled back
     }
