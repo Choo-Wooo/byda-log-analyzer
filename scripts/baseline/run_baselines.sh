@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 대조군 A/B/C 와 본 구현을 같은 입력에 대해 실행하고 시간·피크 RSS 를 비교한다.
-# 정의: Doc/memory_and_corruption_strategy.md  §0.1(peak RSS), §0.4(대조군)
+# 정의: Doc/MEMORY_AND_RESILIENCE.md  §0.1(peak RSS), §0.4(대조군)
 #
 #   scripts/baseline/run_baselines.sh [logfile]
 #   기본 입력: Data/BYDA_Test_Log_500MB.log

@@ -1,4 +1,4 @@
-durl# BYDA — Large-Scale Log Transfer & Analysis System
+# BYDA — Large-Scale Log Transfer & Analysis System
 
 A cross-platform client/server system that streams a ~500 MB virtual-equipment log
 file from a Windows (or Linux) client to a Linux C++17 server, parses and analyses
@@ -15,6 +15,17 @@ Design goals, in order of priority:
 3. **The parser must never crash.** Corrupted lines are handled by return value
    (`std::optional`), not by exceptions — they are classified, fingerprinted,
    counted and reported, and parsing continues to the last line.
+
+---
+
+## Deliverables
+
+| Item | Where |
+|---|---|
+| Build instructions (CMake, Docker, Visual Studio) | [§2](#2-build-and-run) · full detail in [`Doc/BUILD.md`](Doc/BUILD.md) |
+| Network communication architecture | [§3](#3-network-architecture) · full detail in [`Doc/ARCHITECTURE.md`](Doc/ARCHITECTURE.md) |
+| Memory optimisation strategy and corrupted-data algorithms | [§4](#4-memory-optimisation-strategy) and [§5](#5-corrupted-data-handling-algorithm) · full detail in [`Doc/MEMORY_AND_RESILIENCE.md`](Doc/MEMORY_AND_RESILIENCE.md) |
+| Measured results on the 500 MB sample | [§7](#7-verified-results) |
 
 ---
 
@@ -75,49 +86,99 @@ environment.
 
 ```
 Common/include/byda/Protocol.hpp   shared wire protocol (header codec, msg types)
-Server/src/net/                    TcpListener, Session, Frame, UniqueFd
+Server/src/net/                    TcpListener, Session, SocketIo, UniqueFd
 Server/src/parse/                  LineSplitter, LogParser, StatsCollector
 Server/src/db/                     SQLite RAII wrappers, schema, fingerprints
-Server/src/util/                   Logger, byte-order helpers
-Server/tests/                      parser / corrupted-data test harnesses
+Server/src/util/                   Logger, ScopedThread, metrics, RSS probe
+Server/tests/                      parser / splitter / concurrency / session suites
 Client/core/                       platform-independent transfer logic
 Client/cli/                        headless CLI client (Linux + Windows)
 Client/ui_imgui/                   Dear ImGui GUI (Windows only)
 Data/                              500 MB sample log (never enters a container image)
-Doc/                               assignment + design document
+Doc/BUILD.md                       build, test and packaging instructions
+Doc/ARCHITECTURE.md                network communication architecture
+Doc/MEMORY_AND_RESILIENCE.md       memory budget and corrupted-data algorithms
+scripts/                           integration test, baseline measurements
 ```
 
-CMake targets: **`byda_server`**, **`byda_client_cli`**, **`byda_client_gui`**.
+CMake targets: **`byda_server`**, **`byda_client_cli`**, **`byda_client_gui`**
+(the GUI target produces `byda_client.exe` — its `OUTPUT_NAME` differs from the
+target name).
 
 ---
 
-## 2. Build instructions
+## 2. Build and run
 
-### 2.1 Native Linux (CMake)
+Full instructions, including CMake options, test execution and troubleshooting,
+are in **[`Doc/BUILD.md`](Doc/BUILD.md)**. Quick start below.
+
+### 2.1 Linux / WSL — server, CLI client, tests
 
 ```bash
-sudo apt-get install -y build-essential cmake libsqlite3-dev
+sudo apt-get install -y build-essential cmake libsqlite3-dev python3
 
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
+```
 
+```bash
 ./build/byda_server --port 9000 --db ./byda.db
+```
+
+```bash
 ./build/byda_client_cli --host 127.0.0.1 --port 9000 \
                         --file Data/BYDA_Test_Log_500MB.log --out result.csv
 ```
 
-The server links against `-lsqlite3 -lpthread` and is compiled with
-`-Wall -Wextra -Wpedantic -O2`. For leak verification:
+The server is compiled with `-Wall -Wextra -Wpedantic -O2` and links against
+`-lsqlite3 -lpthread`. The build is warning-free.
 
-```bash
-cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug \
-      -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
-cmake --build build-asan -j"$(nproc)"
+### 2.2 Windows — GUI and CLI client
 
-valgrind --leak-check=full --show-leak-kinds=all ./build/byda_server --port 9000
+Visual Studio 2019 (v142) and 2022 (v143) both work; the project needs C++17
+only. Open *Developer PowerShell for VS* — a plain PowerShell window has no
+`cmake` on `PATH`.
+
+```powershell
+cmake -B build-win -G "Visual Studio 17 2022" -A x64
 ```
 
-### 2.1.1 Command line
+```powershell
+cmake --build build-win --config Release
+```
+
+Use `-G "Visual Studio 16 2019"` for VS2019. Dear ImGui is **not** vendored; it
+is fetched at configure time (`FetchContent`, tag `v1.90.4`), so the first
+configure needs `git` on `PATH` and network access. Offline machines can point
+CMake at a local copy with `-DFETCHCONTENT_SOURCE_DIR_IMGUI=C:/src/imgui`.
+
+Output: `build-win\Release\byda_client_cli.exe` and
+`build-win\Client\ui_imgui\Release\byda_client.exe`. The static CRT (`/MT`) is
+used so the GUI ships as a single executable without redistributables; disable
+with `-DBYDA_STATIC_CRT=OFF`. `byda_server` is Linux-only and is skipped on
+Windows by design.
+
+### 2.3 Docker
+
+Both images are multi-stage: a builder stage with the toolchain, and a runtime
+stage containing only `libsqlite3-0` plus the stripped binary, running as the
+unprivileged user `byda` (uid 10001). `.dockerignore` excludes `Data/`, so the
+500 MB log never reaches the daemon or a layer; it is supplied to the client at
+runtime as a read-only bind mount.
+
+```bash
+docker compose up --build
+```
+
+```bash
+mkdir -p out && docker compose --profile test run --rm byda-client
+```
+
+The result lands at `./out/result.csv` on the host. The server image declares a
+`HEALTHCHECK` with a 30 s interval, so the client waits about half a minute for
+the server to report healthy before it starts.
+
+### 2.4 Command-line reference
 
 ```
 byda_server [--port N] [--db PATH] [--no-db] [--log PATH] [--log-level L]
@@ -135,7 +196,7 @@ letting `std::stoi` throw. Exit codes: `0` success, `1` failure, `2` usage,
 `3` cancelled.
 
 Log lines carry a millisecond timestamp, level, thread id and a two-axis
-`module/event` tag, and the file sink rotates at 64 MB keeping 5 generations:
+`module/event` tag; the file sink rotates at 64 MB keeping 5 generations:
 
 ```
 2026-08-30T17:01:35.720Z [INFO ] [t:49ed] [ops/metrics_final] active=0 accepted=1 ...
@@ -145,97 +206,18 @@ A metrics line (active/accepted/rejected/completed/failed sessions, bytes,
 anomaly lines, dropped patterns, age of the last success, peak RSS) is emitted
 every 30 s and once more at shutdown.
 
-### 2.2 Docker / docker compose
-
-Both images are multi-stage: a builder stage with `build-essential`, `cmake` and
-`libsqlite3-dev`, and a runtime stage containing only `libsqlite3-0` plus the
-stripped binary. The server runs as the unprivileged user `byda` (uid 10001).
-
-```bash
-# Server only (default; the client sits behind the "test" profile)
-docker compose up --build
-
-# Run the headless client against it; Data/ is bind-mounted READ-ONLY
-mkdir -p out
-docker compose --profile test run --rm byda-client
-# -> ./out/result.csv on the host
-```
-
-Manual equivalents (note: the build context is the **repository root**):
-
-```bash
-docker build -f Server/docker/Dockerfile -t byda-server .
-docker build -f Client/docker/Dockerfile -t byda-client .
-```
-
-Details:
-
-* `EXPOSE 9000`; the SQLite database is persisted to the named volume
-  `byda-db` mounted at `/var/lib/byda`.
-* `HEALTHCHECK` opens a TCP connection to `127.0.0.1:9000` using bash's
-  `/dev/tcp`, so no extra package is needed in the runtime image.
-* Services share the user-defined bridge network `byda-net`; the client reaches
-  the server by its service name `byda-server`.
-* `.dockerignore` excludes `Data/`, build directories and `.git/`, so the 500 MB
-  log is **never** sent to the daemon or baked into a layer. It is provided to
-  the client at runtime as a read-only bind mount (`./Data:/data:ro`).
-* All `apt-get install` calls use `--no-install-recommends` and delete
-  `/var/lib/apt/lists` in the same layer.
-
-### 2.3 Windows (Visual Studio 2019 or 2022)
-
-Both toolsets work. The project requires C++17 only, and every MSVC flag used
-(`/W4 /permissive- /utf-8 /MP`, static CRT via `MSVC_RUNTIME_LIBRARY`) is
-supported by VS2019 (v142) as well as VS2022 (v143). Installing VS2022 is *not*
-required.
-
-```powershell
-:: Visual Studio 2019
-cmake -S . -B build -G "Visual Studio 16 2019" -A x64
-
-:: Visual Studio 2022
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-
-cmake --build build --config Release --target byda_client_gui
-cmake --build build --config Release --target byda_client_cli
-
-.\build\Release\byda_client.exe
-```
-
-Prerequisites on Windows:
-
-| Requirement | Why |
-|---|---|
-| VS workload "Desktop development with C++" | MSVC toolset + Windows 10/11 SDK (`d3d11.lib`, `dxgi.lib`, `shobjidl.h`) |
-| CMake >= 3.16 | `MSVC_RUNTIME_LIBRARY` needs CMake >= 3.15 with policy `CMP0091`; VS2019 16.11 bundles CMake 3.20+ |
-| Git for Windows | `FetchContent` clones Dear ImGui at configure time |
-
-If the build machine has no Git or no network, download Dear ImGui **v1.90.4**
-manually and point CMake at it instead:
-
-```powershell
-cmake -S . -B build -G "Visual Studio 16 2019" -A x64 ^
-      -DFETCHCONTENT_SOURCE_DIR_IMGUI=C:/src/imgui
-```
-
-* `byda_client_gui` uses Dear ImGui with the `imgui_impl_win32` + `imgui_impl_dx11`
-  backends. Dear ImGui is **not** vendored in this repository; it is fetched at
-  configure time (tag `v1.90.4`) so that no third-party source is committed.
-* The static CRT (`/MT`) is used so a single `.exe` can be shipped without
-  redistributables. Disable with `-DBYDA_STATIC_CRT=OFF`.
-* `byda_client_cli` builds on both Windows and Linux; the server target is
-  Linux-only (POSIX sockets, `fork`/`setsid` daemonisation).
-
 ---
 
 ## 3. Network architecture
+
+Full description, including sequence and state diagrams, is in
+**[`Doc/ARCHITECTURE.md`](Doc/ARCHITECTURE.md)**.
 
 ### 3.1 Frame format
 
 TCP is a byte stream, so the protocol defines its own message boundaries. Every
 frame starts with a fixed **16-byte header**, all integers little-endian and of
-explicit width (`uint16_t` / `uint32_t` / `uint64_t`), encoded byte-by-byte so
-the codec is endian-safe regardless of host.
+explicit width, encoded byte-by-byte so the codec is endian-safe on any host.
 
 ```
  offset  size  field
@@ -250,6 +232,10 @@ the codec is endian-safe regardless of host.
 Header decoding rejects a frame if `magic` does not match or if
 `length > 1 MiB` (`kMaxPayload`). Either condition terminates the session
 immediately, so a corrupt or hostile length field can never drive an allocation.
+
+The definition lives in a single header, `Common/include/byda/Protocol.hpp`,
+which **both** the server and the client compile. A protocol change that only
+lands on one side is a build error, not a runtime failure.
 
 ### 3.2 Message types
 
@@ -281,12 +267,22 @@ Client                                     Server
   | close                                  session thread joins (RAII)
 ```
 
+The upload phase is **full duplex**: `PROGRESS` travels back on the same socket
+while chunks are still going out, so the GUI progress bar reflects what the
+server has actually parsed, not what the client has sent.
+
+While waiting for the result the client separates two time scales: a socket
+receive timeout expiring means "still working" and it keeps waiting, whereas a
+separate analysis deadline (10 min) means "no response" and fails with a precise
+diagnosis. Analysing 500 MB legitimately outlasts one socket timeout.
+
 ### 3.4 Concurrency and robustness
 
 * **Thread per connection**, capped at 8 concurrent sessions by a hand-rolled
   `CountingSemaphore`. The workload is "few clients × huge files", where a
   CPU-bound parse would otherwise block every other connection in a single-thread
-  epoll loop.
+  epoll loop. A connection over the cap receives `ERROR 503` with a reason string
+  instead of being dropped silently.
 * The UI thread and the worker thread communicate only through `std::atomic`
   snapshots, so the progress bar never takes a lock and the Windows GUI cannot
   freeze during a 500 MB transfer.
@@ -316,6 +312,9 @@ Client                                     Server
 
 ## 4. Memory optimisation strategy
 
+Measurement definitions, baselines and the full derivation are in
+**[`Doc/MEMORY_AND_RESILIENCE.md`](Doc/MEMORY_AND_RESILIENCE.md)**.
+
 | Item                          | Budget          |
 |-------------------------------|-----------------|
 | recv buffer                   | 64 KB (allocated once, reused) |
@@ -323,8 +322,6 @@ Client                                     Server
 | aggregation map (25 hour buckets × 5 modules) | ≤ 64 KB |
 | CSV serialisation buffer      | ≤ 64 KB (streamed out) |
 | **total per session**         | **< 1 MB**      |
-
-Techniques:
 
 1. **64 KB streaming chunks.** The client reads the file in 64 KB blocks and the
    server parses each block on arrival. The full file is never resident on either
@@ -334,22 +331,24 @@ Techniques:
    3.48 M lines, allocating one `std::string` per line would mean 3.48 M
    allocations; this design performs none.
 3. **Bounded carry buffer.** The partial line spanning a chunk boundary is kept
-   in a `std::string carry_` capped at 8 KB (`kMaxLine`). A newline-free garbage
-   stream is dropped and counted as `OVERSIZE` instead of growing without bound —
-   this is the defence against an attacker (or a broken device) sending 500 MB
-   with no `\n`.
+   in a `std::string` capped at 8 KB. A newline-free garbage stream is dropped
+   and counted as `OVERSIZE` instead of growing without bound — the defence
+   against a broken device sending 500 MB with no `\n`.
 4. **Bounded aggregation keys.** The key space is `date × hour × module`, i.e.
    ~125 rows, so the `unordered_map` cannot grow with input size.
-5. **SQLite `PRAGMA cache_size = -2000`** (a hard 2 MB page-cache cap, negative
-   value = KiB rather than pages), together with a single deferred write at the
-   end of the run inside one transaction. The database never competes with the
-   parser for memory.
+5. **SQLite `PRAGMA cache_size = -2000`** (a hard 2 MB page-cache cap), together
+   with a single deferred write at the end of the run inside one transaction. The
+   database never competes with the parser for memory.
 6. **Numerically stable averaging.** Welford's online algorithm is used for the
    speed statistics instead of a running sum, so accumulating 580 k samples does
    not lose precision and cannot overflow.
+7. **Sizes announced over the network are never trusted for allocation.** Both
+   the frame `length` field (1 MiB cap) and the announced result size (256 MB cap,
+   4 MB reserve cap) are bounded before any buffer is grown.
 
-**Measured peak RSS: 3.9 MB** for the full 500 MB analysis — well below the 50 MB
-recommendation of the assignment.
+**Measured peak RSS: 3.9 MB** for the full 500 MB analysis. The end-to-end
+integration test additionally asserts that the whole server process stays under
+**50 MB** and fails the build if it does not.
 
 ---
 
@@ -357,6 +356,8 @@ recommendation of the assignment.
 
 The sample file contains intentionally damaged lines (~0.001 %). Requirements:
 never crash, never let a bad line abort the run, and report what was found.
+Full derivation and adversarial-input measurements are in
+**[`Doc/MEMORY_AND_RESILIENCE.md`](Doc/MEMORY_AND_RESILIENCE.md)**.
 
 ### 5.1 Non-throwing, optional-based parsing
 
@@ -368,31 +369,26 @@ Failure is a *return value*, not an exception. On the hot path (3.48 M lines) a
 `throw`/`catch` per bad line would be both slow and structurally fragile; a
 `noexcept` parser that returns `std::nullopt` cannot unwind past the session loop.
 
-Defensive rules, applied in order:
+Defensive rules, applied in order: empty lines are skipped; a missing leading
+`[` is `NoLeadingBracket`; each of the four `[...]` header blocks is extracted
+with `find(']')` and checked against `npos` **every time**; all indexing goes
+through `substr` with a prior length check (raw `operator[]` is forbidden — this
+is what turns a would-be segmentation fault into a counted, skipped line); a
+missing `"BYDA::"` module tag is `NoModuleTag`; timestamp length and separator
+positions are validated before the hour field is parsed with `std::from_chars`
+(**not** `std::stoi`, which throws).
 
-1. Empty / whitespace-only line → skipped.
-2. `line[0] != '['` → `NoLeadingBracket` (the `HeadBraceLoss` case).
-3. Each of the four `[...]` header blocks is extracted with `find(']')` and the
-   result is checked against `npos` *every time* (the `OpenBraceLeak` case).
-4. All indexing goes through `substr` with a prior length check. Raw
-   `operator[]` indexing is forbidden — this is what turns a would-be
-   segmentation fault into a counted, skipped line.
-5. Missing `"BYDA::"` module tag → `NoModuleTag` (the `RAW_FRAME_DECODE_FAILURE`
-   garbage-octet case).
-6. Timestamp length and separator positions are validated before the hour field
-   is parsed with `std::from_chars` (**not** `std::stoi`, which throws).
-
-Hybrid regex usage: the hot path is a manual `string_view` scan (2–5 s for
+**Hybrid regex usage.** The hot path is a manual `string_view` scan (2–5 s for
 3.48 M lines, versus 30–90 s for `std::regex`). `std::regex` is applied only to
 the ~0.001 % of lines that already failed the manual scan, as a second-chance
-recovery and fingerprint-normalisation step — the assignment's regex requirement
-is satisfied without paying for it 3.48 million times.
+recovery and fingerprint-normalisation step — the regex requirement is satisfied
+without paying for it 3.48 million times.
 
 ### 5.2 Number extraction: `strtod` + `errno`, not `stod`
 
-`std::stod` throws (`invalid_argument` / `out_of_range`) and
-`std::from_chars(double)` does not exist on GCC 9.4. The parser copies the token
-into a 64-byte stack array (guaranteeing NUL termination, no allocation) and then:
+`std::stod` throws and `std::from_chars(double)` does not exist on GCC 9.4. The
+parser copies the token into a 64-byte stack array (guaranteeing NUL termination,
+no allocation) and then:
 
 ```cpp
 errno = 0;
@@ -408,7 +404,7 @@ if (value < kSpdMin || value > kSpdMax) return skip(ParseError::OutOfRange);  //
 `errno` is thread-local, so concurrent sessions cannot interfere. Rejected values
 are **counted, not silently dropped**, and reported in the CSV.
 
-### 5.3 The six anomaly categories
+### 5.3 Anomaly categories
 
 | category    | meaning                                        | real case in the sample data                 |
 |-------------|------------------------------------------------|----------------------------------------------|
@@ -438,11 +434,11 @@ included) → `<N>`; hex-like tokens of length ≥ 8 → `<HEX>`; whitespace col
 and trimmed; truncate to 200 characters. FNV-1a is implemented inline
 (`constexpr`, no external dependency).
 
-The database therefore holds a **pattern dictionary** plus lightweight
-occurrence rows: 26 anomaly events collapse into 5 distinct patterns, and a
-production system where the same bug fires a million times still grows linearly
-in *patterns*, not in *events*. Detailed logging is additionally rate-limited to
-the first 100 occurrences per error type, with a counter afterwards.
+The database therefore holds a **pattern dictionary** plus lightweight occurrence
+rows: 26 anomaly events collapse into 5 distinct patterns, and a production system
+where the same bug fires a million times still grows linearly in *patterns*, not
+in *events*. Detailed logging is additionally rate-limited to the first 100
+occurrences per error type, with a counter afterwards.
 
 ### 5.5 Failure isolation
 
@@ -453,14 +449,14 @@ never fails an analysis.**
 
 ---
 
----
-
-## 5.6 Quality gates: tests and sanitizers
+## 6. Tests and sanitizers
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 cd build && ctest --output-on-failure
 ```
+
+Expected: `100% tests passed, 0 tests failed out of 5`.
 
 | ctest target       | What it pins down |
 |--------------------|-------------------|
@@ -477,17 +473,16 @@ wherever the project builds).
 Sanitizer builds are wired into CMake:
 
 ```bash
-cmake -B build-asan  -DBYDA_SANITIZER=address    # ASan + UBSan
-cmake -B build-ubsan -DBYDA_SANITIZER=undefined
-cmake -B build-tsan  -DBYDA_SANITIZER=thread     # needs libtsan installed
+cmake -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBYDA_SANITIZER=address
 ```
 
-ASan and UBSan runs are clean (0 findings). TSan is wired but was not run here:
-this machine ships `libtsan.a` without `libtsan_preinit.o`, so it cannot link.
+`address` (ASan + UBSan) and `undefined` runs are clean — 0 findings. `thread` is
+wired but was not run here: this machine ships `libtsan.a` without
+`libtsan_preinit.o`, so it cannot link.
 
 ---
 
-## 6. Verified results
+## 7. Verified results
 
 Full scan of `Data/BYDA_Test_Log_500MB.log` on the verified toolchain above:
 
@@ -496,7 +491,7 @@ Full scan of `Data/BYDA_Test_Log_500MB.log` on the verified toolchain above:
 | Lines parsed                  | **3,483,528**                     |
 | Bytes parsed                  | **506,286,814**                   |
 | Wall-clock parse time         | **4.58 s** (~110 MB/s, ~760 k lines/s) |
-| **Peak RSS**                  | **3.9 MB** (limit: 50 MB)         |
+| **Peak RSS**                  | **3.9 MB** (budget: 50 MB)        |
 | Anomaly lines detected        | **26** (0.00075 %)                |
 | Distinct anomaly patterns     | **5** (after fingerprint dedup)   |
 | `spd` samples accepted        | **580,661**                       |
