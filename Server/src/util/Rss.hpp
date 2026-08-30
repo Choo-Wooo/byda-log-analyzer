@@ -1,7 +1,8 @@
-// Reads the process peak RSS from /proc so the 50 MB budget can be reported.
-#ifndef BYDA_RSS_HPP
-#define BYDA_RSS_HPP
-
+/**
+ * @file Rss.hpp
+ * @brief Reads the process peak RSS from /proc so the 50 MB budget can be reported.
+ */
+#pragma once
 #include <cstdint>
 #include <fstream>
 #include <string>
@@ -23,4 +24,3 @@ inline std::uint64_t peakRssKb() {
 }
 
 } // namespace byda
-#endif

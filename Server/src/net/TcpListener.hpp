@@ -1,6 +1,4 @@
-#ifndef BYDA_TCP_LISTENER_HPP
-#define BYDA_TCP_LISTENER_HPP
-
+#pragma once
 #include <cstdint>
 #include <string>
 
@@ -8,19 +6,19 @@
 
 namespace byda {
 
+/// @brief RAII listening socket whose accept() can be woken by stop().
 class TcpListener {
 public:
     bool listen(std::uint16_t port, int backlog = 16);
 
-    // Returns an invalid fd on shutdown or a recoverable error.
+    /// @brief Returns an invalid fd on shutdown or a recoverable error.
     UniqueFd accept(std::string& peerOut, int pollMs = 500);
 
     void stop() noexcept;   // wakes accept() up
-    bool valid() const noexcept { return fd_.valid(); }
+    bool valid() const noexcept { return _fd.valid(); }
 
 private:
-    UniqueFd fd_;
+    UniqueFd _fd;
 };
 
 } // namespace byda
-#endif

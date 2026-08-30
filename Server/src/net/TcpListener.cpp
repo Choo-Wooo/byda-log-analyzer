@@ -37,15 +37,15 @@ bool TcpListener::listen(std::uint16_t port, int backlog) {
         Logger::instance().error(std::string("listen(): ") + std::strerror(errno));
         return false;
     }
-    fd_ = std::move(s);
+    _fd = std::move(s);
     return true;
 }
 
 UniqueFd TcpListener::accept(std::string& peerOut, int pollMs) {
-    if (!fd_) return UniqueFd();
+    if (!_fd) return UniqueFd();
 
     pollfd pfd{};
-    pfd.fd     = fd_.get();
+    pfd.fd     = _fd.get();
     pfd.events = POLLIN;
 
     // Poll instead of a blocking accept so SIGTERM is noticed promptly.
@@ -54,7 +54,7 @@ UniqueFd TcpListener::accept(std::string& peerOut, int pollMs) {
 
     sockaddr_in peer{};
     socklen_t len = sizeof(peer);
-    UniqueFd c(::accept(fd_.get(), reinterpret_cast<sockaddr*>(&peer), &len));
+    UniqueFd c(::accept(_fd.get(), reinterpret_cast<sockaddr*>(&peer), &len));
     if (!c) {
         if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR && errno != ECONNABORTED) {
             Logger::instance().warn(std::string("accept(): ") + std::strerror(errno));
@@ -72,9 +72,9 @@ UniqueFd TcpListener::accept(std::string& peerOut, int pollMs) {
 }
 
 void TcpListener::stop() noexcept {
-    if (fd_) {
-        ::shutdown(fd_.get(), SHUT_RDWR);
-        fd_.reset();
+    if (_fd) {
+        ::shutdown(_fd.get(), SHUT_RDWR);
+        _fd.reset();
     }
 }
 

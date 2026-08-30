@@ -1,7 +1,8 @@
-// RAII ownership for sqlite3 handles. No manual close/finalize anywhere.
-#ifndef BYDA_SQLITE_RAII_HPP
-#define BYDA_SQLITE_RAII_HPP
-
+/**
+ * @file SqliteRaii.hpp
+ * @brief RAII ownership for sqlite3 handles. No manual close/finalize anywhere.
+ */
+#pragma once
 #include <sqlite3.h>
 
 #include <memory>
@@ -10,24 +11,27 @@
 
 namespace byda {
 
+/// @brief Exception type carrying an sqlite result code and message.
 class DbError : public std::runtime_error {
 public:
     DbError(int rc, const std::string& what)
-        : std::runtime_error("sqlite(" + std::to_string(rc) + "): " + what), rc_(rc) {}
-    int code() const noexcept { return rc_; }
+        : std::runtime_error("sqlite(" + std::to_string(rc) + "): " + what), _rc(rc) {}
+    int code() const noexcept { return _rc; }
 private:
-    int rc_;
+    int _rc;
 };
 
-struct Sqlite3Deleter {
+/// @brief unique_ptr deleter that closes an sqlite connection.
+struct sqlite3_deleter {
     void operator()(sqlite3* p) const noexcept { if (p != nullptr) ::sqlite3_close_v2(p); }
 };
-struct StmtDeleter {
+/// @brief unique_ptr deleter that finalizes a prepared statement.
+struct stmt_deleter {
     void operator()(sqlite3_stmt* p) const noexcept { if (p != nullptr) ::sqlite3_finalize(p); }
 };
 
-using DbHandle   = std::unique_ptr<sqlite3, Sqlite3Deleter>;
-using StmtHandle = std::unique_ptr<sqlite3_stmt, StmtDeleter>;
+using db_handle_t   = std::unique_ptr<sqlite3, sqlite3_deleter>;
+using stmt_handle_t = std::unique_ptr<sqlite3_stmt, stmt_deleter>;
 
 inline void execOrThrow(sqlite3* db, const char* sql) {
     char* rawMsg = nullptr;                       // owned by sqlite, freed via sqlite3_free
@@ -39,46 +43,47 @@ inline void execOrThrow(sqlite3* db, const char* sql) {
     }
 }
 
-inline DbHandle openDatabase(const std::string& path) {
+inline db_handle_t openDatabase(const std::string& path) {
     sqlite3* raw = nullptr;
     const int rc = ::sqlite3_open_v2(
         path.c_str(), &raw,
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
-    // sqlite3_open_v2 can hand back a handle even on failure: take ownership first,
-    // check the result code second. Reversing this order leaks the handle.
-    DbHandle db(raw);
+    /**
+     * @brief sqlite3_open_v2 can hand back a handle even on failure: take ownership first,
+     * check the result code second. Reversing this order leaks the handle.
+     */
+    db_handle_t db(raw);
     if (rc != SQLITE_OK) {
         throw DbError(rc, (db ? ::sqlite3_errmsg(db.get()) : "out of memory"));
     }
     return db;
 }
 
-inline StmtHandle prepare(sqlite3* db, const char* sql) {
+inline stmt_handle_t prepare(sqlite3* db, const char* sql) {
     sqlite3_stmt* raw = nullptr;
     const int rc = ::sqlite3_prepare_v2(db, sql, -1, &raw, nullptr);
-    StmtHandle st(raw);
+    stmt_handle_t st(raw);
     if (rc != SQLITE_OK) throw DbError(rc, ::sqlite3_errmsg(db));
     return st;
 }
 
-// Scope guard: rolls back unless commit() was called.
+/// @brief Scope guard: rolls back unless commit() was called.
 class Transaction {
 public:
-    explicit Transaction(sqlite3* db) : db_(db) { execOrThrow(db_, "BEGIN IMMEDIATE"); }
+    explicit Transaction(sqlite3* db) : _db(db) { execOrThrow(_db, "BEGIN IMMEDIATE"); }
     ~Transaction() {
-        if (!done_ && db_ != nullptr) {
-            ::sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);  // must not throw
+        if (!_done && _db != nullptr) {
+            ::sqlite3_exec(_db, "ROLLBACK", nullptr, nullptr, nullptr);  // must not throw
         }
     }
     Transaction(const Transaction&)            = delete;
     Transaction& operator=(const Transaction&) = delete;
 
-    void commit() { execOrThrow(db_, "COMMIT"); done_ = true; }
+    void commit() { execOrThrow(_db, "COMMIT"); _done = true; }
 
 private:
-    sqlite3* db_ = nullptr;   // non-owning observer
-    bool     done_ = false;
+    sqlite3* _db = nullptr;   // non-owning observer
+    bool     _done = false;
 };
 
 } // namespace byda
-#endif
