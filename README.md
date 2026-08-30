@@ -1,4 +1,4 @@
-# BYDA — Large-Scale Log Transfer & Analysis System
+durl# BYDA — Large-Scale Log Transfer & Analysis System
 
 A cross-platform client/server system that streams a ~500 MB virtual-equipment log
 file from a Windows (or Linux) client to a Linux C++17 server, parses and analyses
@@ -116,6 +116,34 @@ cmake --build build-asan -j"$(nproc)"
 
 valgrind --leak-check=full --show-leak-kinds=all ./build/byda_server --port 9000
 ```
+
+### 2.1.1 Command line
+
+```
+byda_server [--port N] [--db PATH] [--no-db] [--log PATH] [--log-level L]
+            [--daemon] [--max-sessions N] [--io-timeout-ms N]
+    L = debug|info|warn|error
+
+byda_client_cli --file PATH [--host H] [--port N] [--out result.csv]
+                [--io-timeout-ms N] [--connect-timeout-ms N] [--attempts N]
+                [--cancel-after-ms N] [--quiet]
+byda_client_cli --test-connection [--host H] [--port N]
+```
+
+Every numeric argument is range-checked and reports a diagnostic instead of
+letting `std::stoi` throw. Exit codes: `0` success, `1` failure, `2` usage,
+`3` cancelled.
+
+Log lines carry a millisecond timestamp, level, thread id and a two-axis
+`module/event` tag, and the file sink rotates at 64 MB keeping 5 generations:
+
+```
+2026-08-30T17:01:35.720Z [INFO ] [t:49ed] [ops/metrics_final] active=0 accepted=1 ...
+```
+
+A metrics line (active/accepted/rejected/completed/failed sessions, bytes,
+anomaly lines, dropped patterns, age of the last success, peak RSS) is emitted
+every 30 s and once more at shutdown.
 
 ### 2.2 Docker / docker compose
 
@@ -265,8 +293,22 @@ Client                                     Server
 * `SIGPIPE` is ignored; broken connections are detected via `EPIPE` /
   `ECONNRESET` return codes from `send()`, so an abruptly killed peer cannot take
   the process down.
-* `SIGTERM` / `SIGINT` clear an atomic run flag and shut down the listening
-  socket, releasing `accept()`; all session threads are joined before exit.
+* `SIGTERM` / `SIGINT` set an atomic run flag, stop the listener **and actively
+  cancel every live session**: `SessionRegistry` holds a `weak_ptr` to each
+  session, and `Session::requestCancel()` calls `shutdown(fd, SHUT_RDWR)` so a
+  thread blocked in `recv()` returns immediately instead of after `SO_RCVTIMEO`.
+  Measured: a 500 MB upload in flight, `--io-timeout-ms 60000` → the daemon exits
+  in **7 ms**.
+* Shutdown never joins blindly. `ScopedThread::joinFor(5000)` waits a bounded
+  time for a confirmed completion flag; a straggler is reported at ERROR level
+  with a count instead of hanging the process silently.
+* The client is symmetric: `TransferClient::cancel()` publishes the socket under
+  a mutex and shuts it down, so Ctrl-C / `docker stop` / the GUI Cancel button
+  abort a transfer in ~100 ms rather than after the I/O timeout.
+* `StatsRepository` is shared by every session thread and serialises the whole
+  persist transaction under one mutex: sqlite's FULLMUTEX makes a single call
+  safe, but not a multi-statement `BEGIN IMMEDIATE` + `last_insert_rowid()`
+  sequence.
 * Because every descriptor lives in a `UniqueFd`, stack unwinding closes sockets
   on *every* exit path — early `return`, error, or exception.
 
@@ -408,6 +450,40 @@ Persistence is best-effort and strictly downstream of analysis: if SQLite fails
 to open or a write fails, the error is logged, a flag is set in the CSV summary,
 and the analysis result is still returned to the client. **A database failure
 never fails an analysis.**
+
+---
+
+---
+
+## 5.6 Quality gates: tests and sanitizers
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+cd build && ctest --output-on-failure
+```
+
+| ctest target       | What it pins down |
+|--------------------|-------------------|
+| `parser_unit`      | every corruption family, timestamp field ranges, `strtod` exotica (`0x1A`, `inf`, `nan`), denormal underflow, hostile input |
+| `splitter_unit`    | chunk boundaries, CRLF, exact byte offsets, over-long lines flagged `truncated` |
+| `concurrency_unit` | 8 threads × 8 concurrent `StatsRepository::persist()`, `joinFor()` timeout semantics, semaphore `stop()`, multi-threaded logging, bucket-growth bounds |
+| `session_protocol` | real loopback socket: happy path, unexpected frame → `ERROR 400`, peer vanishing mid-upload, **cancel unblocking a blocked `recv()`**, idle timeout → `ERROR 408` |
+| `integration_e2e`  | real server + real CLI: probe, upload/analyse/download, byte-identical repeat run, SQLite persistence, fast failure on an unreachable port, cancel exit code and latency, two concurrent uploads, shutdown with a transfer in flight, peak-RSS budget |
+
+Test functions use the `TDD_` prefix required by the guideline and are registered
+through `Server/tests/TestSupport.hpp` (no external framework, so the tests build
+wherever the project builds).
+
+Sanitizer builds are wired into CMake:
+
+```bash
+cmake -B build-asan  -DBYDA_SANITIZER=address    # ASan + UBSan
+cmake -B build-ubsan -DBYDA_SANITIZER=undefined
+cmake -B build-tsan  -DBYDA_SANITIZER=thread     # needs libtsan installed
+```
+
+ASan and UBSan runs are clean (0 findings). TSan is wired but was not run here:
+this machine ships `libtsan.a` without `libtsan_preinit.o`, so it cannot link.
 
 ---
 
