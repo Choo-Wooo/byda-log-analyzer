@@ -1,6 +1,4 @@
-#ifndef BYDA_STATS_COLLECTOR_HPP
-#define BYDA_STATS_COLLECTOR_HPP
-
+#pragma once
 #include <array>
 #include <cstdint>
 #include <map>
@@ -13,9 +11,11 @@
 
 namespace byda {
 
-// Welford online mean/variance: numerically stable over millions of samples
-// and mergeable across runs (see design doc 3.6 / 9.3).
-struct Welford {
+/**
+ * @brief Welford online mean/variance: numerically stable over millions of samples
+ * and mergeable across runs (see design doc 3.6 / 9.3).
+ */
+struct welford {
     std::uint64_t count = 0;
     double mean = 0.0;
     double m2   = 0.0;
@@ -37,12 +37,13 @@ struct Welford {
     double stddev() const noexcept;
 };
 
-struct AnomalyAccum {
+/// @brief Accumulated evidence for one distinct anomaly fingerprint.
+struct anomaly_accum {
     std::string   fingerprint;
     std::string   sample;
     bool          truncated = false;
-    AnomalyCategory category = AnomalyCategory::Unknown;
-    ParseError    error = ParseError::Ok;
+    anomaly_category category = anomaly_category::unknown;
+    parse_error    error = parse_error::ok;
     std::string   module;          // empty when unknown
     std::uint64_t hits = 0;
     std::uint64_t firstLine = 0;
@@ -51,49 +52,70 @@ struct AnomalyAccum {
     std::string   logTs;
 };
 
+/// @brief Streaming aggregator: module/hour counts, speed statistics and anomalies.
 class StatsCollector {
 public:
-    // Bounds memory even for pathological input (design doc 9.6).
-    static constexpr std::size_t kMaxDistinctPatterns = 1000;
+    /// @brief Bounds memory even for pathological input (design doc 9.6).
+    static constexpr std::size_t MAX_DISTINCT_PATTERNS = 1000;
+    /**
+     * @brief Hostile input must not be able to grow the aggregation maps without limit.
+     * 24 h x 366 d of buckets is far beyond any real log, yet keeps the maps small.
+     */
+    static constexpr std::size_t MAX_SPEED_BUCKETS  = 8784;
+    static constexpr std::size_t MAX_MODULE_BUCKETS = 50000;
 
-    void onLine(std::string_view line, std::uint64_t lineNo, std::uint64_t byteOffset);
+    /**
+     * @brief truncated == true means the line exceeded LineSplitter::MAX_LINE and was cut;
+     * it is recorded as an OVERSIZE anomaly instead of being parsed.
+     */
+    /// @param line       line payload, without the newline
+    /// @param lineNo     1-based line number, used in anomaly evidence
+    /// @param byteOffset byte offset of the line in the original stream
+    /// @param truncated  true when the line exceeded LineSplitter::MAX_LINE
+    void onLine(std::string_view line, std::uint64_t lineNo, std::uint64_t byteOffset,
+                bool truncated = false);
 
-    // --- accessors ---
-    std::uint64_t totalLines()   const noexcept { return totalLines_; }
-    std::uint64_t validLines()   const noexcept { return validLines_; }
-    std::uint64_t anomalyLines() const noexcept { return anomalyLines_; }
-    std::uint64_t emptyLines()   const noexcept { return emptyLines_; }
+    /// @brief --- accessors ---
+    std::uint64_t totalLines()   const noexcept { return _totalLines; }
+    std::uint64_t validLines()   const noexcept { return _validLines; }
+    std::uint64_t anomalyLines() const noexcept { return _anomalyLines; }
+    std::uint64_t emptyLines()   const noexcept { return _emptyLines; }
 
-    const std::map<std::string, std::uint64_t>& moduleHourly() const noexcept { return moduleHourly_; }
-    const std::map<std::string, Welford>&       speedHourly()  const noexcept { return speedHourly_; }
-    const Welford&                              speedTotal()   const noexcept { return speedTotal_; }
-    const std::unordered_map<std::string, AnomalyAccum>& anomalies() const noexcept { return anomalies_; }
-    const std::array<std::uint64_t, kParseErrorCount>& errorCounts() const noexcept { return errorCounts_; }
-    std::uint64_t droppedPatterns() const noexcept { return droppedPatterns_; }
+    const std::map<std::string, std::uint64_t>& moduleHourly() const noexcept { return _moduleHourly; }
+    const std::map<std::string, welford>&       speedHourly()  const noexcept { return _speedHourly; }
+    const welford&                              speedTotal()   const noexcept { return _speedTotal; }
+    const std::unordered_map<std::string, anomaly_accum>& anomalies() const noexcept { return _anomalies; }
+    const std::array<std::uint64_t, PARSE_ERROR_COUNT>& errorCounts() const noexcept { return _errorCounts; }
+    std::uint64_t droppedPatterns() const noexcept { return _droppedPatterns; }
+    std::uint64_t droppedBuckets()  const noexcept { return _droppedBuckets; }
+    std::uint64_t truncatedLines()  const noexcept { return _truncatedLines; }
 
-    // Serializes the full report (design doc 3.8). Appends to out.
+    /// @brief Serializes the full report (design doc 3.8). Appends to out.
     void writeCsv(std::string& out) const;
 
 private:
-    void recordAnomaly(std::string_view line, ParseError err, std::string_view module,
+    void     bumpModuleBucket(const std::string& key);
+    welford* speedBucket(const std::string& key);   // nullptr once the cap is hit
+    void recordAnomaly(std::string_view line, parse_error err, std::string_view module,
                        std::uint64_t lineNo, std::uint64_t byteOffset,
                        std::string_view logTs);
 
-    std::uint64_t totalLines_   = 0;
-    std::uint64_t validLines_   = 0;
-    std::uint64_t anomalyLines_ = 0;
-    std::uint64_t emptyLines_   = 0;
+    std::uint64_t _totalLines   = 0;
+    std::uint64_t _validLines   = 0;
+    std::uint64_t _anomalyLines = 0;
+    std::uint64_t _emptyLines   = 0;
 
-    // key: "date|HH|module" - ordered map keeps CSV output deterministic.
-    std::map<std::string, std::uint64_t> moduleHourly_;
-    std::map<std::string, Welford>       speedHourly_;   // key: "date HH:00:00"
-    Welford                              speedTotal_;
+    /// @brief key: "date|HH|module" - ordered map keeps CSV output deterministic.
+    std::map<std::string, std::uint64_t> _moduleHourly;
+    std::map<std::string, welford>       _speedHourly;   // key: "date HH:00:00"
+    welford                              _speedTotal;
 
-    std::unordered_map<std::string, AnomalyAccum> anomalies_;
-    std::uint64_t droppedPatterns_ = 0;
+    std::unordered_map<std::string, anomaly_accum> _anomalies;
+    std::uint64_t _droppedPatterns = 0;
+    std::uint64_t _droppedBuckets  = 0;
+    std::uint64_t _truncatedLines  = 0;
 
-    std::array<std::uint64_t, kParseErrorCount> errorCounts_{};
+    std::array<std::uint64_t, PARSE_ERROR_COUNT> _errorCounts{};
 };
 
 } // namespace byda
-#endif

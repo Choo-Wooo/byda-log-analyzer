@@ -7,7 +7,7 @@
 
 namespace byda {
 
-double Welford::stddev() const noexcept { return std::sqrt(variance()); }
+double welford::stddev() const noexcept { return std::sqrt(variance()); }
 
 namespace {
 
@@ -26,6 +26,11 @@ std::string fmt(double v) {
     return (n > 0) ? std::string(buf.data(), static_cast<std::size_t>(n)) : std::string("0.000000");
 }
 
+// Sort key base: subtracting the hit count from a constant turns 'most hits
+// first' into a plain ascending string sort. It only has to exceed any possible
+// hit count for a single run.
+constexpr unsigned long long HIT_SORT_BASE = 9999999999ull;
+
 // RFC4180-ish quoting so corrupt samples never break the CSV.
 std::string csvEscape(std::string_view s) {
     bool need = false;
@@ -43,17 +48,35 @@ std::string csvEscape(std::string_view s) {
 
 } // namespace
 
-void StatsCollector::recordAnomaly(std::string_view line, ParseError err,
+// Bucket maps are the only unbounded aggregation state in the parser, so both
+// insertions go through these helpers: an existing key is always updated, a new
+// key is only created while the map is below its cap (adversarial input just
+// increments _droppedBuckets instead of growing memory).
+void StatsCollector::bumpModuleBucket(const std::string& key) {
+    auto it = _moduleHourly.find(key);
+    if (it != _moduleHourly.end()) { it->second += 1; return; }
+    if (_moduleHourly.size() >= MAX_MODULE_BUCKETS) { ++_droppedBuckets; return; }
+    _moduleHourly.emplace(key, 1);
+}
+
+welford* StatsCollector::speedBucket(const std::string& key) {
+    auto it = _speedHourly.find(key);
+    if (it != _speedHourly.end()) return &it->second;
+    if (_speedHourly.size() >= MAX_SPEED_BUCKETS) { ++_droppedBuckets; return nullptr; }
+    return &_speedHourly[key];
+}
+
+void StatsCollector::recordAnomaly(std::string_view line, parse_error err,
                                    std::string_view module, std::uint64_t lineNo,
                                    std::uint64_t byteOffset, std::string_view logTs) {
-    ++anomalyLines_;
-    errorCounts_[static_cast<std::size_t>(err)] += 1;
+    ++_anomalyLines;
+    _errorCounts[static_cast<std::size_t>(err)] += 1;
 
     std::string fp = fingerprintOf(line);
-    auto it = anomalies_.find(fp);
-    if (it == anomalies_.end()) {
-        if (anomalies_.size() >= kMaxDistinctPatterns) { ++droppedPatterns_; return; }
-        AnomalyAccum a;
+    auto it = _anomalies.find(fp);
+    if (it == _anomalies.end()) {
+        if (_anomalies.size() >= MAX_DISTINCT_PATTERNS) { ++_droppedPatterns; return; }
+        anomaly_accum a;
         a.fingerprint = fp;
         a.sample      = makeSample(line, a.truncated);
         a.category    = categorize(err);
@@ -64,7 +87,7 @@ void StatsCollector::recordAnomaly(std::string_view line, ParseError err,
         a.lastLine    = lineNo;
         a.firstOffset = byteOffset;
         a.logTs.assign(logTs.begin(), logTs.end());
-        anomalies_.emplace(std::move(fp), std::move(a));
+        _anomalies.emplace(std::move(fp), std::move(a));
         return;
     }
     ++it->second.hits;
@@ -72,14 +95,23 @@ void StatsCollector::recordAnomaly(std::string_view line, ParseError err,
 }
 
 void StatsCollector::onLine(std::string_view line, std::uint64_t lineNo,
-                            std::uint64_t byteOffset) {
-    ++totalLines_;
+                            std::uint64_t byteOffset, bool truncated) {
+    ++_totalLines;
 
-    ParseError err = ParseError::Ok;
-    const std::optional<LogRecord> rec = parseLine(line, err);
+    // An over-long line reached us as a bounded prefix. Parsing it would produce a
+    // misleading verdict, so it is reported for what it is: an OVERSIZE anomaly.
+    if (truncated) {
+        ++_truncatedLines;
+        recordAnomaly(line, parse_error::line_too_long, std::string_view{}, lineNo, byteOffset,
+                      std::string_view{});
+        return;
+    }
+
+    parse_error err = parse_error::ok;
+    const std::optional<log_record> rec = parseLine(line, err);
 
     if (!rec.has_value()) {
-        if (err == ParseError::EmptyLine) { ++emptyLines_; return; }
+        if (err == parse_error::empty_line) { ++_emptyLines; return; }
         recordAnomaly(line, err, std::string_view{}, lineNo, byteOffset, std::string_view{});
         return;
     }
@@ -91,51 +123,54 @@ void StatsCollector::onLine(std::string_view line, std::uint64_t lineNo,
     key += static_cast<char>('0' + (rec->hour % 10));
     key += '|';
     key.append(rec->module.begin(), rec->module.end());
-    moduleHourly_[key] += 1;
+    bumpModuleBucket(key);
 
     // Task 2: average speed from lines containing spd[...].
     double spd = 0.0;
-    ParseError numErr = ParseError::Ok;
+    parse_error numErr = parse_error::ok;
     if (extractNumeric(line, "spd", spd, numErr)) {
-        speedTotal_.add(spd);
-        speedHourly_[bucketKey(rec->date, rec->hour)].add(spd);
-    } else if (numErr != ParseError::Ok) {
+        _speedTotal.add(spd);
+        if (welford* w = speedBucket(bucketKey(rec->date, rec->hour))) w->add(spd);
+    } else if (numErr != parse_error::ok) {
         // Structurally valid line carrying an unusable value: still an anomaly,
         // but the line itself was parsed, so statistics for task 1 remain valid.
-        ++speedTotal_.outliers;
-        speedHourly_[bucketKey(rec->date, rec->hour)].outliers += 1;
+        ++_speedTotal.outliers;
+        if (welford* w = speedBucket(bucketKey(rec->date, rec->hour))) w->outliers += 1;
         recordAnomaly(line, numErr, rec->module, lineNo, byteOffset, rec->timestamp);
-        ++validLines_;
+        ++_validLines;
         return;
     }
 
     // Semantic check on other numeric fields (catches CorruptPayload: rfLane[X]).
     for (const std::string_view k : {std::string_view("nodeUID"), std::string_view("rfLane")}) {
         double tmp = 0.0;
-        ParseError e2 = ParseError::Ok;
-        if (!extractNumeric(line, k, tmp, e2) && e2 != ParseError::Ok) {
+        parse_error e2 = parse_error::ok;
+        if (!extractNumeric(line, k, tmp, e2) && e2 != parse_error::ok) {
             recordAnomaly(line, e2, rec->module, lineNo, byteOffset, rec->timestamp);
-            ++validLines_;
+            ++_validLines;
             return;
         }
     }
 
-    ++validLines_;
+    ++_validLines;
 }
 
 void StatsCollector::writeCsv(std::string& out) const {
     out += "# section,summary\n";
     out += "metric,value\n";
-    out += "total_lines," + std::to_string(totalLines_) + "\n";
-    out += "valid_lines," + std::to_string(validLines_) + "\n";
-    out += "empty_lines," + std::to_string(emptyLines_) + "\n";
-    out += "anomaly_lines," + std::to_string(anomalyLines_) + "\n";
-    out += "distinct_anomaly_patterns," + std::to_string(anomalies_.size()) + "\n";
+    out += "total_lines," + std::to_string(_totalLines) + "\n";
+    out += "valid_lines," + std::to_string(_validLines) + "\n";
+    out += "empty_lines," + std::to_string(_emptyLines) + "\n";
+    out += "anomaly_lines," + std::to_string(_anomalyLines) + "\n";
+    out += "distinct_anomaly_patterns," + std::to_string(_anomalies.size()) + "\n";
+    out += "truncated_lines," + std::to_string(_truncatedLines) + "\n";
+    out += "dropped_patterns," + std::to_string(_droppedPatterns) + "\n";
+    out += "dropped_buckets," + std::to_string(_droppedBuckets) + "\n";
     out += "\n";
 
     out += "# section,module_hourly\n";
     out += "date,hour,module,count\n";
-    for (const auto& kv : moduleHourly_) {
+    for (const auto& kv : _moduleHourly) {
         const std::string& k = kv.first;
         const std::size_t p1 = k.find('|');
         const std::size_t p2 = k.find('|', p1 + 1);
@@ -152,18 +187,18 @@ void StatsCollector::writeCsv(std::string& out) const {
 
     out += "# section,speed_total\n";
     out += "metric,value\n";
-    out += "sample_count," + std::to_string(speedTotal_.count) + "\n";
-    out += "average_spd," + fmt(speedTotal_.mean) + "\n";
-    out += "stddev_spd," + fmt(speedTotal_.stddev()) + "\n";
-    out += "min_spd," + fmt(speedTotal_.count ? speedTotal_.minV : 0.0) + "\n";
-    out += "max_spd," + fmt(speedTotal_.count ? speedTotal_.maxV : 0.0) + "\n";
-    out += "outlier_discarded," + std::to_string(speedTotal_.outliers) + "\n";
+    out += "sample_count," + std::to_string(_speedTotal.count) + "\n";
+    out += "average_spd," + fmt(_speedTotal.mean) + "\n";
+    out += "stddev_spd," + fmt(_speedTotal.stddev()) + "\n";
+    out += "min_spd," + fmt(_speedTotal.count ? _speedTotal.minV : 0.0) + "\n";
+    out += "max_spd," + fmt(_speedTotal.count ? _speedTotal.maxV : 0.0) + "\n";
+    out += "outlier_discarded," + std::to_string(_speedTotal.outliers) + "\n";
     out += "\n";
 
     out += "# section,speed_hourly\n";
     out += "bucket,sample_count,average_spd,stddev_spd,min_spd,max_spd,outliers\n";
-    for (const auto& kv : speedHourly_) {
-        const Welford& w = kv.second;
+    for (const auto& kv : _speedHourly) {
+        const welford& w = kv.second;
         out += csvEscape(kv.first);
         out += ',' + std::to_string(w.count);
         out += ',' + fmt(w.mean);
@@ -177,10 +212,10 @@ void StatsCollector::writeCsv(std::string& out) const {
 
     out += "# section,errors\n";
     out += "error_type,count\n";
-    for (std::size_t i = 0; i < kParseErrorCount; ++i) {
-        if (errorCounts_[i] == 0) continue;
-        out += toString(static_cast<ParseError>(i));
-        out += ',' + std::to_string(errorCounts_[i]);
+    for (std::size_t i = 0; i < PARSE_ERROR_COUNT; ++i) {
+        if (_errorCounts[i] == 0) continue;
+        out += toString(static_cast<parse_error>(i));
+        out += ',' + std::to_string(_errorCounts[i]);
         out += '\n';
     }
     out += "\n";
@@ -188,16 +223,16 @@ void StatsCollector::writeCsv(std::string& out) const {
     out += "# section,anomaly_patterns\n";
     out += "category,error_code,module,hits,first_line,last_line,sample\n";
     // Deterministic order: most frequent first, then by first occurrence.
-    std::map<std::string, const AnomalyAccum*> ordered;
-    for (const auto& kv : anomalies_) {
+    std::map<std::string, const anomaly_accum*> ordered;
+    for (const auto& kv : _anomalies) {
         std::array<char, 48> pre{};
         std::snprintf(pre.data(), pre.size(), "%012llu|%012llu",
-                      static_cast<unsigned long long>(9999999999ull - kv.second.hits),
+                      static_cast<unsigned long long>(HIT_SORT_BASE - kv.second.hits),
                       static_cast<unsigned long long>(kv.second.firstLine));
         ordered.emplace(std::string(pre.data()), &kv.second);
     }
     for (const auto& kv : ordered) {
-        const AnomalyAccum& a = *kv.second;
+        const anomaly_accum& a = *kv.second;
         out += toString(a.category);
         out += ',';
         out += toString(a.error);
