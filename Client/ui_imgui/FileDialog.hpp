@@ -37,4 +37,3 @@ bool saveFileDialog(void* ownerHwnd, const std::string& defaultName, std::string
 } // namespace byda
 
 #endif // _WIN32
-#endif // BYDA_UI_FILEDIALOG_HPP

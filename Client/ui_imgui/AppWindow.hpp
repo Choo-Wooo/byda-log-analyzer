@@ -67,4 +67,3 @@ private:
 } // namespace ui
 } // namespace byda
 
-#endif // BYDA_UI_APPWINDOW_HPP

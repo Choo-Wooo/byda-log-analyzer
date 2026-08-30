@@ -39,6 +39,14 @@ endif()
 if(MSVC)
     add_compile_options(/W4 /permissive-)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+    # Every MSVC target must agree on the CRT. byda_client_core is linked into both
+    # byda_client_cli and byda_client_gui, so selecting /MT on the GUI alone leaves
+    # the core at /MD and the link fails with LNK1169 (multiply defined symbols).
+    # Declared here, before any target exists, so the choice is project-wide.
+    option(BYDA_STATIC_CRT "Link the static MSVC runtime (/MT) for a single-file exe" ON)
+    if(BYDA_STATIC_CRT)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
 else()
     add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
