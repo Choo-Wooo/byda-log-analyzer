@@ -12,6 +12,30 @@ endif()
 option(BYDA_BUILD_TESTS "Build offline test harnesses" ON)
 option(BYDA_BUILD_GUI   "Build the Dear ImGui client (Windows only)" ON)
 
+# Sanitizer builds are part of the quality gate, not an afterthought:
+#   cmake -B build-asan -DBYDA_SANITIZER=address  (address|undefined|thread|none)
+set(BYDA_SANITIZER "none" CACHE STRING "Enable a sanitizer: none|address|undefined|thread")
+set_property(CACHE BYDA_SANITIZER PROPERTY STRINGS none address undefined thread)
+
+if(NOT BYDA_SANITIZER STREQUAL "none")
+    if(MSVC)
+        message(WARNING "BYDA_SANITIZER is only supported with GCC/Clang")
+    else()
+        if(BYDA_SANITIZER STREQUAL "address")
+            set(BYDA_SAN_FLAGS -fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer)
+        elseif(BYDA_SANITIZER STREQUAL "undefined")
+            set(BYDA_SAN_FLAGS -fsanitize=undefined -fno-omit-frame-pointer)
+        elseif(BYDA_SANITIZER STREQUAL "thread")
+            set(BYDA_SAN_FLAGS -fsanitize=thread -fno-omit-frame-pointer)
+        else()
+            message(FATAL_ERROR "unknown BYDA_SANITIZER: ${BYDA_SANITIZER}")
+        endif()
+        add_compile_options(${BYDA_SAN_FLAGS} -g)
+        add_link_options(${BYDA_SAN_FLAGS})
+        message(STATUS "byda: sanitizer      = ${BYDA_SANITIZER}")
+    endif()
+endif()
+
 if(MSVC)
     add_compile_options(/W4 /permissive-)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -19,6 +43,8 @@ else()
     add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
+# Shared protocol headers are consumed as <byda/Protocol.hpp> through this
+# interface target, so no source file needs a "../../../Common/..." path.
 add_library(byda_common INTERFACE)
 target_include_directories(byda_common INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/Common/include)
 
@@ -60,8 +86,38 @@ if(UNIX)
         add_executable(byda_parser_test Server/tests/parser_test.cpp)
         target_link_libraries(byda_parser_test PRIVATE byda_core)
 
+        add_executable(byda_splitter_test Server/tests/tdd_splitter_test.cpp)
+        target_link_libraries(byda_splitter_test PRIVATE byda_core)
+
+        add_executable(byda_concurrency_test Server/tests/tdd_concurrency_test.cpp)
+        target_link_libraries(byda_concurrency_test PRIVATE byda_core)
+
+        add_executable(byda_session_test Server/tests/tdd_session_test.cpp)
+        target_link_libraries(byda_session_test PRIVATE byda_core)
+
         enable_testing()
-        add_test(NAME parser_unit COMMAND byda_parser_test)
+        add_test(NAME parser_unit       COMMAND byda_parser_test)
+        add_test(NAME splitter_unit     COMMAND byda_splitter_test)
+        add_test(NAME concurrency_unit  COMMAND byda_concurrency_test)
+        add_test(NAME session_protocol  COMMAND byda_session_test)
+        set_tests_properties(session_protocol PROPERTIES TIMEOUT 120)
+        set_tests_properties(concurrency_unit PROPERTIES TIMEOUT 120)
+
+        # End-to-end: real server process + real CLI client + cancellation path.
+        if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/integration_test.sh)
+            # A sanitized process pays a large fixed memory cost, so the RSS budget
+            # assertion is relaxed there instead of being silently dropped.
+            set(BYDA_RSS_BUDGET_KB 51200)
+            if(NOT BYDA_SANITIZER STREQUAL "none")
+                set(BYDA_RSS_BUDGET_KB 2000000)
+            endif()
+            add_test(NAME integration_e2e
+                     COMMAND ${CMAKE_COMMAND} -E env
+                             BYDA_BIN_DIR=$<TARGET_FILE_DIR:byda_server>
+                             BYDA_RSS_BUDGET_KB=${BYDA_RSS_BUDGET_KB}
+                             bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/integration_test.sh)
+            set_tests_properties(integration_e2e PROPERTIES TIMEOUT 300)
+        endif()
     endif()
 endif()
 

@@ -1,149 +1,157 @@
 // Unit tests for the never-crash parser. Exercises every corruption family
 // found in the real 500 MB log plus hostile synthetic input.
-#include <cassert>
-#include <cstdio>
 #include <string>
 #include <vector>
 
-#include "../src/parse/LineSplitter.hpp"
 #include "../src/parse/LogParser.hpp"
 #include "../src/parse/StatsCollector.hpp"
+#include "TestSupport.hpp"
+
+using byda::parse_error;
 
 namespace {
 
-int g_failed = 0;
-
-void check(bool cond, const char* what) {
-    if (!cond) { std::fprintf(stderr, "FAIL: %s\n", what); ++g_failed; }
-}
-
-void expectError(const std::string& line, byda::ParseError want, const char* what) {
-    byda::ParseError err = byda::ParseError::Ok;
+void expectError(const std::string& line, parse_error want, const char* what) {
+    parse_error err = parse_error::ok;
     const auto r = byda::parseLine(line, err);
-    check(!r.has_value() && err == want, what);
+    byda_test::expect(!r.has_value() && err == want, what);
     if (err != want) {
-        std::fprintf(stderr, "  got=%s want=%s line=[%s]\n",
-                     byda::toString(err), byda::toString(want), line.c_str());
+        std::fprintf(stderr, "    got=%s want=%s line=[%s]\n", byda::toString(err),
+                     byda::toString(want), line.c_str());
     }
 }
+
+const char* const VALID_LINE =
+    "[2026-06-19_22:00:00.045000][7710][30482][1885246073] "
+    "BYDA::RadarTrackNodeState: node_state_synced: nodeUID[47], rfLane[3], lockState[1->0]";
 
 } // namespace
 
-int main() {
-    using byda::ParseError;
-
-    // ---- happy path ----
-    {
-        const std::string good =
-            "[2026-06-19_22:00:00.045000][7710][30482][1885246073] "
-            "BYDA::RadarTrackNodeState: node_state_synced: nodeUID[47], rfLane[3], lockState[1->0]";
-        ParseError err = ParseError::Ok;
-        const auto r = byda::parseLine(good, err);
-        check(r.has_value(), "valid line parses");
-        if (r) {
-            check(r->module == "RadarTrackNodeState", "module extracted");
-            check(r->hour == 22, "hour extracted");
-            check(r->date == "2026-06-19", "date extracted");
-        }
-    }
-
-    // ---- the four poison families from the real file ----
-    expectError("2026-06-19_22:20:00.111111][7710][30482][1885246073] BYDA::HeadBraceLoss: raw[9]",
-                ParseError::NoLeadingBracket, "HeadBraceLoss detected");
-
-    expectError("[2026-06-19_22:05:00.123456][7710][30482][1885246073 BYDA::OpenBraceLeak: rfLane[3]",
-                ParseError::UnclosedBracket, "OpenBraceLeak detected");
-
-    expectError("[2026-06-19_22:15:00.000000] !@#$RAW_FRAME_DECODE_FAILURE_GARBAGE_OCTETS%^&*()",
-                ParseError::NoModuleTag, "garbage octets detected");
-
-    // ---- numeric extraction ----
-    {
-        double v = 0.0;
-        ParseError err = ParseError::Ok;
-        const std::string spd =
-            "[2026-06-19_22:00:00.309000][7710][30482][1885246073] "
-            "BYDA::BeamSteerCtrlUnitImpl: unitAddr[4181], spd[137500.000000], advDelta[62750.000000]";
-        check(byda::extractNumeric(spd, "spd", v, err) && v == 137500.0, "spd extracted");
-
-        const std::string huge =
-            "[2026-06-19_22:25:00.999999][7710][30482][1885246073] "
-            "BYDA::BeyondLimit: spd[888888888888888888888.88]";
-        v = 0.0; err = ParseError::Ok;
-        check(!byda::extractNumeric(huge, "spd", v, err) && err == ParseError::OutOfRange,
-              "absurd spd rejected as OutOfRange");
-
-        const std::string bad =
-            "[2026-06-19_22:10:00.654321][7710][30482][1885246073] "
-            "BYDA::CorruptPayload: nodeUID[NONE], rfLane[X]";
-        v = 0.0; err = ParseError::Ok;
-        check(!byda::extractNumeric(bad, "nodeUID", v, err) && err == ParseError::BadNumber,
-              "non-numeric field rejected as BadNumber");
-    }
-
-    // ---- hostile input must not crash ----
-    {
-        const std::vector<std::string> nasty = {
-            "", " ", "\t", "[", "[]", "[[[[[[", "]]]]]]",
-            "[2026-06-19_22:00:00.000000]",
-            "[2026-06-19_22:00:00.000000][1][2][3]",
-            "[2026-06-19_99:99:99.000000][1][2][3] BYDA::X: y",
-            "[not-a-timestamp][1][2][3] BYDA::X: y",
-            "[2026-06-19_22:00:00.000000][a][b][c] BYDA::X: y",
-            std::string(20000, 'A'),
-            std::string("[2026-06-19_22:00:00.000000][1][2][3] BYDA::") + std::string(5000, 'M'),
-            std::string("\x01\x02\x03\xff\xfe", 5),
-        };
-        for (const std::string& s : nasty) {
-            ParseError err = ParseError::Ok;
-            const auto r = byda::parseLine(s, err);
-            (void)r;
-            double v = 0.0;
-            ParseError e2 = ParseError::Ok;
-            (void)byda::extractNumeric(s, "spd", v, e2);
-        }
-        check(true, "hostile input survived without crashing");
-    }
-
-    // ---- line splitter across chunk boundaries ----
-    {
-        const std::string data = "line1\nline2\nline3";
-        for (std::size_t split = 1; split < data.size(); ++split) {
-            byda::LineSplitter sp;
-            std::vector<std::string> got;
-            auto sink = [&](std::string_view l, bool) { got.emplace_back(l); };
-            sp.feed(std::string_view(data.data(), split), sink);
-            sp.feed(std::string_view(data.data() + split, data.size() - split), sink);
-            sp.flush(sink);
-            check(got.size() == 3 && got[0] == "line1" && got[1] == "line2" && got[2] == "line3",
-                  "splitter handles every boundary");
-        }
-    }
-
-    // ---- runaway line is bounded, not fatal ----
-    {
-        byda::LineSplitter sp;
-        std::size_t emitted = 0;
-        auto sink = [&](std::string_view l, bool) { emitted += l.size(); };
-        const std::string blob(100000, 'X');
-        sp.feed(blob, sink);
-        sp.flush(sink);
-        check(emitted <= byda::LineSplitter::kMaxLine, "runaway line capped at kMaxLine");
-    }
-
-    // ---- statistics on a mixed stream ----
-    {
-        byda::StatsCollector st;
-        st.onLine("[2026-06-19_22:00:00.000000][1][2][3] BYDA::M: spd[100.0]", 1, 0);
-        st.onLine("[2026-06-19_22:00:00.000000][1][2][3] BYDA::M: spd[200.0]", 2, 0);
-        st.onLine("garbage", 3, 0);
-        check(st.totalLines() == 3, "total counted");
-        check(st.anomalyLines() == 1, "anomaly counted");
-        check(st.speedTotal().count == 2, "two speed samples");
-        check(st.speedTotal().mean == 150.0, "mean is 150");
-    }
-
-    if (g_failed == 0) std::fprintf(stderr, "all parser tests passed\n");
-    else               std::fprintf(stderr, "%d test(s) failed\n", g_failed);
-    return g_failed == 0 ? 0 : 1;
+BYDA_TEST(TDD_parserAcceptsWellFormedLine) {
+    parse_error err = parse_error::ok;
+    const auto r = byda::parseLine(VALID_LINE, err);
+    byda_test::expect(r.has_value(), "valid line parses");
+    if (!r) return;
+    byda_test::expect(r->module == "RadarTrackNodeState", "module extracted");
+    byda_test::expectEq(r->hour, 22, "hour extracted");
+    byda_test::expect(r->date == "2026-06-19", "date extracted");
 }
+
+BYDA_TEST(TDD_parserDetectsTheFourCorruptionFamilies) {
+    expectError("2026-06-19_22:20:00.111111][7710][30482][1885246073] BYDA::HeadBraceLoss: raw[9]",
+                parse_error::no_leading_bracket, "HeadBraceLoss detected");
+    expectError("[2026-06-19_22:05:00.123456][7710][30482][1885246073 BYDA::OpenBraceLeak: rfLane[3]",
+                parse_error::unclosed_bracket, "OpenBraceLeak detected");
+    expectError("[2026-06-19_22:15:00.000000] !@#$RAW_FRAME_DECODE_FAILURE_GARBAGE_OCTETS%^&*()",
+                parse_error::no_module_tag, "garbage octets detected");
+    expectError("[2026-06-19_99:99:99.000000][1][2][3] BYDA::X: y",
+                parse_error::bad_timestamp, "impossible timestamp detected");
+}
+
+BYDA_TEST(TDD_parserValidatesEveryTimestampField) {
+    // Regression: only the hour used to be range-checked.
+    expectError("[2026-06-19_22:71:00.000000][1][2][3] BYDA::X: y",
+                parse_error::bad_timestamp, "minute out of range detected");
+    expectError("[2026-06-19_22:00:99.000000][1][2][3] BYDA::X: y",
+                parse_error::bad_timestamp, "second out of range detected");
+    expectError("[2026-13-19_22:00:00.000000][1][2][3] BYDA::X: y",
+                parse_error::bad_timestamp, "month out of range detected");
+    expectError("[2026-06-19 22:00:00.000000][1][2][3] BYDA::X: y",
+                parse_error::bad_timestamp, "wrong separator detected");
+}
+
+BYDA_TEST(TDD_numericExtractionAcceptsRealMeasurements) {
+    double v = 0.0;
+    parse_error err = parse_error::ok;
+    const std::string spd =
+        "[2026-06-19_22:00:00.309000][7710][30482][1885246073] "
+        "BYDA::BeamSteerCtrlUnitImpl: unitAddr[4181], spd[137500.000000], advDelta[62750.000000]";
+    byda_test::expect(byda::extractNumeric(spd, "spd", v, err) && v == 137500.0, "spd extracted");
+}
+
+BYDA_TEST(TDD_numericExtractionRejectsOutOfRangeAndGarbage) {
+    double v = 0.0;
+    parse_error err = parse_error::ok;
+    const std::string huge =
+        "[2026-06-19_22:25:00.999999][7710][30482][1885246073] "
+        "BYDA::BeyondLimit: spd[888888888888888888888.88]";
+    byda_test::expect(!byda::extractNumeric(huge, "spd", v, err) && err == parse_error::out_of_range,
+                      "absurd spd rejected as OutOfRange");
+
+    v = 0.0; err = parse_error::ok;
+    const std::string bad =
+        "[2026-06-19_22:10:00.654321][7710][30482][1885246073] "
+        "BYDA::CorruptPayload: nodeUID[NONE], rfLane[X]";
+    byda_test::expect(!byda::extractNumeric(bad, "nodeUID", v, err) && err == parse_error::bad_number,
+                      "non-numeric field rejected as BadNumber");
+}
+
+BYDA_TEST(TDD_numericExtractionRejectsStrtodExotica) {
+    // Regression: strtod happily accepts hex, inf/nan and leading blanks, which
+    // would have entered the statistics as real measurements.
+    const char* const exotic[] = {
+        "BYDA::X: spd[0x1A]", "BYDA::X: spd[inf]", "BYDA::X: spd[nan]",
+        "BYDA::X: spd[  12.5]", "BYDA::X: spd[12.5.5]", "BYDA::X: spd[1e]",
+    };
+    for (const char* line : exotic) {
+        double v = 0.0;
+        parse_error err = parse_error::ok;
+        byda_test::expect(!byda::extractNumeric(line, "spd", v, err) &&
+                              err == parse_error::bad_number,
+                          "exotic strtod input rejected");
+    }
+}
+
+BYDA_TEST(TDD_numericExtractionTreatsUnderflowAsUsable) {
+    // Regression: a denormal set ERANGE and was misreported as OutOfRange.
+    double v = 1.0;
+    parse_error err = parse_error::ok;
+    const bool ok = byda::extractNumeric("BYDA::X: spd[1e-320]", "spd", v, err);
+    byda_test::expect(ok, "denormal value is accepted");
+    byda_test::expect(err == parse_error::ok, "denormal is not an anomaly");
+}
+
+BYDA_TEST(TDD_parserSurvivesHostileInput) {
+    const std::vector<std::string> nasty = {
+        "", " ", "\t", "[", "[]", "[[[[[[", "]]]]]]",
+        "[2026-06-19_22:00:00.000000]",
+        "[2026-06-19_22:00:00.000000][1][2][3]",
+        "[not-a-timestamp][1][2][3] BYDA::X: y",
+        "[2026-06-19_22:00:00.000000][a][b][c] BYDA::X: y",
+        std::string(20000, 'A'),
+        std::string("[2026-06-19_22:00:00.000000][1][2][3] BYDA::") + std::string(5000, 'M'),
+        std::string("\x01\x02\x03\xff\xfe", 5),
+    };
+    for (const std::string& s : nasty) {
+        parse_error err = parse_error::ok;
+        (void)byda::parseLine(s, err);
+        double v = 0.0;
+        parse_error e2 = parse_error::ok;
+        (void)byda::extractNumeric(s, "spd", v, e2);
+    }
+    byda_test::expect(true, "hostile input survived without crashing");
+}
+
+BYDA_TEST(TDD_statsCollectorAggregatesMixedStream) {
+    byda::StatsCollector st;
+    st.onLine("[2026-06-19_22:00:00.000000][1][2][3] BYDA::M: spd[100.0]", 1, 0);
+    st.onLine("[2026-06-19_22:00:00.000000][1][2][3] BYDA::M: spd[200.0]", 2, 0);
+    st.onLine("garbage", 3, 0);
+    byda_test::expectEq(st.totalLines(), 3u, "total counted");
+    byda_test::expectEq(st.anomalyLines(), 1u, "anomaly counted");
+    byda_test::expectEq(st.speedTotal().count, 2u, "two speed samples");
+    byda_test::expectEq(st.speedTotal().mean, 150.0, "mean is 150");
+}
+
+BYDA_TEST(TDD_statsCollectorRecordsTruncatedLineAsOversize) {
+    byda::StatsCollector st;
+    st.onLine("[2026-06-19_22:00:00.000000][1][2][3] BYDA::M: spd[100.0]", 1, 0, true);
+    byda_test::expectEq(st.truncatedLines(), 1u, "truncated line counted");
+    byda_test::expectEq(st.anomalyLines(), 1u, "truncated line is an anomaly");
+    std::string csv;
+    st.writeCsv(csv);
+    byda_test::expect(csv.find("OVERSIZE") != std::string::npos, "OVERSIZE category emitted");
+    byda_test::expect(csv.find("LineTooLong") != std::string::npos, "LineTooLong error emitted");
+}
+
+int main() { return byda_test::runAll("parser"); }
