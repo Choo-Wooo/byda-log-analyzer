@@ -2,53 +2,53 @@
 
 namespace byda {
 
-const char* toString(Phase p) noexcept {
+const char* toString(phase p) noexcept {
     switch (p) {
-        case Phase::Idle:        return "Idle";
-        case Phase::Connecting:  return "Connecting";
-        case Phase::Uploading:   return "Uploading";
-        case Phase::Analyzing:   return "Analyzing";
-        case Phase::Downloading: return "Downloading";
-        case Phase::Done:        return "Done";
-        case Phase::Failed:      return "Failed";
+        case phase::idle:        return "Idle";
+        case phase::connecting:  return "Connecting";
+        case phase::uploading:   return "Uploading";
+        case phase::analyzing:   return "Analyzing";
+        case phase::downloading: return "Downloading";
+        case phase::done:        return "Done";
+        case phase::failed:      return "Failed";
         default:                 return "Cancelled";
     }
 }
 
 void TransferState::log(const std::string& msg) {
-    std::lock_guard<std::mutex> lk(mu_);
-    messages_.push_back(msg);
-    while (messages_.size() > kMaxLogLines) messages_.pop_front();
+    std::lock_guard<std::mutex> lk(_mu);
+    _messages.push_back(msg);
+    while (_messages.size() > MAX_LOG_LINES) _messages.pop_front();
 }
 
 std::vector<std::string> TransferState::snapshotLog() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return std::vector<std::string>(messages_.begin(), messages_.end());
+    std::lock_guard<std::mutex> lk(_mu);
+    return std::vector<std::string>(_messages.begin(), _messages.end());
 }
 
 std::string TransferState::lastError() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return lastError_;
+    std::lock_guard<std::mutex> lk(_mu);
+    return _lastError;
 }
 
 void TransferState::setLastError(const std::string& e) {
-    std::lock_guard<std::mutex> lk(mu_);
-    lastError_ = e;
+    std::lock_guard<std::mutex> lk(_mu);
+    _lastError = e;
 }
 
 void TransferState::reset() {
-    phase.store(Phase::Idle);
-    bytesSent.store(0);
-    bytesTotal.store(0);
-    csvReceived.store(0);
-    csvTotal.store(0);
-    serverLines.store(0);
-    serverAnomalies.store(0);
-    elapsedMs.store(0);
-    cancelRequested.store(false);
-    std::lock_guard<std::mutex> lk(mu_);
-    messages_.clear();
-    lastError_.clear();
+    _phase.store(phase::idle);
+    _bytesSent.store(0);
+    _bytesTotal.store(0);
+    _csvReceived.store(0);
+    _csvTotal.store(0);
+    _serverLines.store(0);
+    _serverAnomalies.store(0);
+    _elapsedMs.store(0);
+    _cancelRequested.store(false);
+    std::lock_guard<std::mutex> lk(_mu);
+    _messages.clear();
+    _lastError.clear();
 }
 
 } // namespace byda
