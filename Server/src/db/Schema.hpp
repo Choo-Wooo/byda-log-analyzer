@@ -1,11 +1,10 @@
-#ifndef BYDA_SCHEMA_HPP
-#define BYDA_SCHEMA_HPP
+#pragma once
 namespace byda {
 
-inline constexpr int kSchemaVersion = 1;
+inline constexpr int SCHEMA_VERSION = 2;   // v2: runs.status 에 CANCELLED/TIMEOUT 추가
 
-// Kept byte-identical to design doc section 9.3.
-inline constexpr const char* kSchemaSql =
+/// @brief Kept byte-identical to design doc section 9.3.
+inline constexpr const char* SCHEMA_SQL =
     "PRAGMA foreign_keys = ON;\n"
     "\n"
     "-- ─────────────────────────────────────────────\n"
@@ -15,8 +14,15 @@ inline constexpr const char* kSchemaSql =
     "    run_id           INTEGER PRIMARY KEY AUTOINCREMENT,\n"
     "    started_at       TEXT    NOT NULL,          -- ISO8601 UTC\n"
     "    finished_at      TEXT,\n"
-    "    status           TEXT    NOT NULL           -- RUNNING | COMPLETED | FAILED | ABORTED\n"
-    "                     CHECK (status IN ('RUNNING','COMPLETED','FAILED','ABORTED')),\n"
+    "    status           TEXT    NOT NULL\n"
+    "                     -- RUNNING   : 진행 중\n"
+    "                     -- COMPLETED : 정상 종료\n"
+    "                     -- FAILED    : 연결 손실/프로토콜 오류로 중단\n"
+    "                     -- CANCELLED : 사용자/운영자가 취소\n"
+    "                     -- TIMEOUT   : 클라이언트 무응답으로 서버가 중단\n"
+    "                     -- ABORTED   : 서버 종료로 중단\n"
+    "                     CHECK (status IN ('RUNNING','COMPLETED','FAILED',\n"
+    "                                       'CANCELLED','TIMEOUT','ABORTED')),\n"
     "    client_addr      TEXT    NOT NULL,          -- 192.168.0.31:51422\n"
     "    source_name      TEXT    NOT NULL,          -- BYDA_Test_Log_500MB.log\n"
     "    source_bytes     INTEGER NOT NULL,          -- 클라이언트가 선언한 크기\n"
@@ -132,4 +138,3 @@ inline constexpr const char* kSchemaSql =
     "\n";
 
 } // namespace byda
-#endif
