@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include "../../Common/include/byda/Protocol.hpp"
+#include <byda/Protocol.hpp>
 #include "../src/parse/LineSplitter.hpp"
 #include "../src/parse/StatsCollector.hpp"
 
@@ -18,26 +18,22 @@ int main(int argc, char** argv) {
 
     byda::LineSplitter splitter;
     byda::StatsCollector stats;
-    std::vector<char> buf(byda::kChunkSize);
+    std::vector<char> buf(byda::CHUNK_SIZE);
 
-    std::uint64_t lineNo = 0, offset = 0, consumed = 0;
+    std::uint64_t lineNo = 0, consumed = 0;
     const auto t0 = std::chrono::steady_clock::now();
 
     while (in) {
         in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
         const std::size_t n = static_cast<std::size_t>(in.gcount());
         if (n == 0) break;
-        splitter.feed(std::string_view(buf.data(), n),
-                      [&](std::string_view line, bool truncated) {
-                          (void)truncated;
-                          stats.onLine(line, ++lineNo, offset);
-                          offset += line.size() + 1;
-                      });
+        splitter.feed(std::string_view(buf.data(), n), [&](const byda::split_line& l) {
+            stats.onLine(l.text, ++lineNo, l.offset, l.truncated);
+        });
         consumed += n;
     }
-    splitter.flush([&](std::string_view line, bool truncated) {
-        (void)truncated;
-        stats.onLine(line, ++lineNo, offset);
+    splitter.flush([&](const byda::split_line& l) {
+        stats.onLine(l.text, ++lineNo, l.offset, l.truncated);
     });
 
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(

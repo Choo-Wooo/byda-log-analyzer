@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "../../Common/include/byda/Protocol.hpp"
+#include <byda/Protocol.hpp>
 #include "../src/db/StatsRepository.hpp"
 #include "../src/parse/LineSplitter.hpp"
 #include "../src/parse/StatsCollector.hpp"
@@ -18,8 +18,8 @@ int main(int argc, char** argv) {
 
     byda::LineSplitter splitter;
     byda::StatsCollector stats;
-    std::vector<char> buf(byda::kChunkSize);
-    std::uint64_t lineNo = 0, offset = 0, total = 0;
+    std::vector<char> buf(byda::CHUNK_SIZE);
+    std::uint64_t lineNo = 0, total = 0;
 
     const std::string startedAt = byda::nowIso8601Utc();
     while (in) {
@@ -27,17 +27,18 @@ int main(int argc, char** argv) {
         const std::size_t n = static_cast<std::size_t>(in.gcount());
         if (n == 0) break;
         total += n;
-        splitter.feed(std::string_view(buf.data(), n), [&](std::string_view l, bool) {
-            stats.onLine(l, ++lineNo, offset);
-            offset += l.size() + 1;
+        splitter.feed(std::string_view(buf.data(), n), [&](const byda::split_line& l) {
+            stats.onLine(l.text, ++lineNo, l.offset, l.truncated);
         });
     }
-    splitter.flush([&](std::string_view l, bool) { stats.onLine(l, ++lineNo, offset); });
+    splitter.flush([&](const byda::split_line& l) {
+        stats.onLine(l.text, ++lineNo, l.offset, l.truncated);
+    });
 
     byda::StatsRepository repo;
     if (!repo.open(argv[2])) { std::fprintf(stderr, "DB open failed: %s\n", repo.lastError().c_str()); return 3; }
 
-    byda::RunInfo run;
+    byda::run_info run;
     run.startedAt     = startedAt;
     run.finishedAt    = byda::nowIso8601Utc();
     run.clientAddr    = "local:0";
