@@ -33,19 +33,19 @@ public:
     CoTaskString(const CoTaskString&)            = delete;
     CoTaskString& operator=(const CoTaskString&) = delete;
 
-    PWSTR* put() noexcept { reset(); return &p_; }
-    PCWSTR get() const noexcept { return p_; }
-    bool valid() const noexcept { return p_ != nullptr; }
+    PWSTR* put() noexcept { reset(); return &_p; }
+    PCWSTR get() const noexcept { return _p; }
+    bool valid() const noexcept { return _p != nullptr; }
 
     void reset() noexcept {
-        if (p_ != nullptr) {
-            ::CoTaskMemFree(p_);
-            p_ = nullptr;
+        if (_p != nullptr) {
+            ::CoTaskMemFree(_p);
+            _p = nullptr;
         }
     }
 
 private:
-    PWSTR p_ = nullptr;
+    PWSTR _p = nullptr;
 };
 
 std::string toUtf8(PCWSTR w) {
@@ -87,11 +87,11 @@ ComGuard::ComGuard() noexcept {
     const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     // RPC_E_CHANGED_MODE means COM is already up in another mode: usable, but we must not
     // call CoUninitialize() for an initialization we did not perform.
-    ok_ = SUCCEEDED(hr);
+    _ok = SUCCEEDED(hr);
 }
 
 ComGuard::~ComGuard() {
-    if (ok_) ::CoUninitialize();
+    if (_ok) ::CoUninitialize();
 }
 
 bool openFileDialog(void* ownerHwnd, std::string& outPath) {
@@ -100,11 +100,11 @@ bool openFileDialog(void* ownerHwnd, std::string& outPath) {
                                     IID_PPV_ARGS(dlg.GetAddressOf()));
     if (FAILED(hr) || !dlg) return false;
 
-    static const COMDLG_FILTERSPEC kFilters[] = {
+    static const COMDLG_FILTERSPEC FILTERS[] = {
         { L"Log files (*.log;*.txt)", L"*.log;*.txt" },
         { L"All files (*.*)",         L"*.*" },
     };
-    dlg->SetFileTypes(static_cast<UINT>(sizeof(kFilters) / sizeof(kFilters[0])), kFilters);
+    dlg->SetFileTypes(static_cast<UINT>(sizeof(FILTERS) / sizeof(FILTERS[0])), FILTERS);
     dlg->SetTitle(L"Select log file to upload");
 
     DWORD opts = 0;
@@ -126,11 +126,11 @@ bool saveFileDialog(void* ownerHwnd, const std::string& defaultName, std::string
                                     IID_PPV_ARGS(dlg.GetAddressOf()));
     if (FAILED(hr) || !dlg) return false;
 
-    static const COMDLG_FILTERSPEC kFilters[] = {
+    static const COMDLG_FILTERSPEC FILTERS[] = {
         { L"CSV files (*.csv)", L"*.csv" },
         { L"All files (*.*)",   L"*.*" },
     };
-    dlg->SetFileTypes(static_cast<UINT>(sizeof(kFilters) / sizeof(kFilters[0])), kFilters);
+    dlg->SetFileTypes(static_cast<UINT>(sizeof(FILTERS) / sizeof(FILTERS[0])), FILTERS);
     dlg->SetDefaultExtension(L"csv");
     dlg->SetTitle(L"Save analysis result");
 

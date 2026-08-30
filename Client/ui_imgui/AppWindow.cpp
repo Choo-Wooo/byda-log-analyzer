@@ -70,12 +70,12 @@ float fraction(std::uint64_t done, std::uint64_t total) {
     return static_cast<float>(f);
 }
 
-ImVec4 phaseColor(Phase p) {
+ImVec4 phaseColor(phase p) {
     switch (p) {
-        case Phase::Done:      return ImVec4(0.35f, 0.85f, 0.40f, 1.0f);
-        case Phase::Failed:    return ImVec4(0.95f, 0.35f, 0.35f, 1.0f);
-        case Phase::Cancelled: return ImVec4(0.95f, 0.75f, 0.30f, 1.0f);
-        case Phase::Idle:      return ImVec4(0.70f, 0.70f, 0.70f, 1.0f);
+        case phase::done:      return ImVec4(0.35f, 0.85f, 0.40f, 1.0f);
+        case phase::failed:    return ImVec4(0.95f, 0.35f, 0.35f, 1.0f);
+        case phase::cancelled: return ImVec4(0.95f, 0.75f, 0.30f, 1.0f);
+        case phase::idle:      return ImVec4(0.70f, 0.70f, 0.70f, 1.0f);
         default:               return ImVec4(0.40f, 0.75f, 1.00f, 1.0f);
     }
 }
@@ -83,10 +83,10 @@ ImVec4 phaseColor(Phase p) {
 } // namespace
 
 AppWindow::AppWindow() {
-    copyToBuffer("127.0.0.1", host_.data(), host_.size());
-    filePath_[0] = '\0';
-    logLines_.reserve(512);
-    statusText_ = "Ready.";
+    copyToBuffer("127.0.0.1", _host.data(), _host.size());
+    _filePath[0] = '\0';
+    _logLines.reserve(512);
+    _statusText = "Ready.";
 }
 
 // ---------------------------------------------------------------------------
@@ -122,27 +122,27 @@ void AppWindow::render(void* ownerHwnd) {
 // ---------------------------------------------------------------------------
 
 void AppWindow::drawConnectionRow() {
-    const Phase p = client_.state().phase.load(std::memory_order_relaxed);
-    const bool busy = client_.running();
+    const phase p = _client.state()._phase.load(std::memory_order_relaxed);
+    const bool busy = _client.running();
 
     ImGui::BeginDisabled(busy);
     ImGui::SetNextItemWidth(220.0f);
-    ImGui::InputText("Server", host_.data(), host_.size());
+    ImGui::InputText("Server", _host.data(), _host.size());
     ImGui::SameLine();
     ImGui::SetNextItemWidth(120.0f);
-    if (ImGui::InputInt("Port", &port_)) {
-        if (port_ < 1)     port_ = 1;
-        if (port_ > 65535) port_ = 65535;
+    if (ImGui::InputInt("Port", &_port)) {
+        if (_port < 1)     _port = 1;
+        if (_port > 65535) _port = 65535;
     }
     ImGui::SameLine();
     // Reachability probe: a bare TCP connect on a worker thread. The UI thread only
     // reads an atomic, so clicking this can never freeze the window.
     if (ImGui::Button("Connect", ImVec2(90.0f, 0.0f))) {
-        if (host_[0] == '\0') {
-            statusText_    = "Enter a server address first.";
-            statusIsError_ = true;
+        if (_host[0] == '\0') {
+            _statusText    = "Enter a server address first.";
+            _statusIsError = true;
         } else {
-            tester_.start(std::string(host_.data()), static_cast<std::uint16_t>(port_), 3000);
+            _tester.start(std::string(_host.data()), static_cast<std::uint16_t>(_port), 3000);
         }
     }
     ImGui::EndDisabled();
@@ -151,36 +151,36 @@ void AppWindow::drawConnectionRow() {
     ImGui::TextColored(phaseColor(p), "  [ %s ]", toString(p));
 
     // --- probe result line -------------------------------------------------
-    const ConnectionTester::Status ts = tester_.status();
-    if (ts != ConnectionTester::Status::Idle) {
+    const ConnectionTester::connection_status ts = _tester.status();
+    if (ts != ConnectionTester::connection_status::idle) {
         ImVec4 color(0.75f, 0.75f, 0.78f, 1.0f);
         const char* icon = "...";
-        if (ts == ConnectionTester::Status::Ok) {
+        if (ts == ConnectionTester::connection_status::ok) {
             color = ImVec4(0.35f, 0.85f, 0.45f, 1.0f);
             icon  = "OK";
-        } else if (ts == ConnectionTester::Status::Failed) {
+        } else if (ts == ConnectionTester::connection_status::failed) {
             color = ImVec4(0.95f, 0.40f, 0.40f, 1.0f);
             icon  = "FAIL";
         }
-        const std::string msg = tester_.message();
+        const std::string msg = _tester.message();
         ImGui::TextColored(color, "  %-4s %s", icon, msg.c_str());
     }
 }
 
 void AppWindow::drawFileRow(void* ownerHwnd) {
-    const bool busy = client_.running();
+    const bool busy = _client.running();
 
     ImGui::BeginDisabled(busy);
     ImGui::SetNextItemWidth(-160.0f);
-    ImGui::InputText("##logfile", filePath_.data(), filePath_.size());
+    ImGui::InputText("##logfile", _filePath.data(), _filePath.size());
     ImGui::SameLine();
     if (ImGui::Button("Browse...", ImVec2(140.0f, 0.0f))) {
 #ifdef _WIN32
         std::string picked;
         if (openFileDialog(ownerHwnd, picked)) {
-            copyToBuffer(picked, filePath_.data(), filePath_.size());
-            statusText_    = "Selected: " + picked;
-            statusIsError_ = false;
+            copyToBuffer(picked, _filePath.data(), _filePath.size());
+            _statusText    = "Selected: " + picked;
+            _statusIsError = false;
         }
 #else
         (void)ownerHwnd;
@@ -191,8 +191,8 @@ void AppWindow::drawFileRow(void* ownerHwnd) {
 }
 
 void AppWindow::drawActionRow() {
-    const bool busy      = client_.running();
-    const bool canUpload = !busy && filePath_[0] != '\0' && host_[0] != '\0';
+    const bool busy      = _client.running();
+    const bool canUpload = !busy && _filePath[0] != '\0' && _host[0] != '\0';
 
     ImGui::BeginDisabled(!canUpload);
     if (ImGui::Button("Upload & Analyze", ImVec2(180.0f, 0.0f))) {
@@ -203,35 +203,48 @@ void AppWindow::drawActionRow() {
     ImGui::SameLine();
     ImGui::BeginDisabled(!busy);
     if (ImGui::Button("Cancel", ImVec2(120.0f, 0.0f))) {
-        client_.cancel();
-        statusText_    = "Cancel requested.";
-        statusIsError_ = false;
+        _client.cancel();
+        _statusText    = "Cancel requested.";
+        _statusIsError = false;
     }
     ImGui::EndDisabled();
 
     ImGui::SameLine();
-    ImGui::Checkbox("Auto-scroll log", &autoScroll_);
+    // Quit is the only writer of _exitRequested; the message loop polls it. An
+    // in-flight transfer is cancelled first so the worker unwinds through RAII
+    // instead of being torn down by process exit.
+    if (ImGui::Button("Quit", ImVec2(90.0f, 0.0f))) {
+        if (busy) {
+            _client.cancel();
+            _statusText    = "Cancelling before exit...";
+            _statusIsError = false;
+        }
+        _exitRequested = true;
+    }
 
-    if (!statusText_.empty()) {
-        if (statusIsError_) {
-            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s", statusText_.c_str());
+    ImGui::SameLine();
+    ImGui::Checkbox("Auto-scroll log", &_autoScroll);
+
+    if (!_statusText.empty()) {
+        if (_statusIsError) {
+            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s", _statusText.c_str());
         } else {
-            ImGui::TextWrapped("%s", statusText_.c_str());
+            ImGui::TextWrapped("%s", _statusText.c_str());
         }
     }
 }
 
 void AppWindow::drawProgress() {
-    const TransferState& st = client_.state();
+    const TransferState& st = _client.state();
 
-    const Phase         phase     = st.phase.load(std::memory_order_relaxed);
-    const std::uint64_t sent      = st.bytesSent.load(std::memory_order_relaxed);
-    const std::uint64_t total     = st.bytesTotal.load(std::memory_order_relaxed);
-    const std::uint64_t csvGot    = st.csvReceived.load(std::memory_order_relaxed);
-    const std::uint64_t csvTotal  = st.csvTotal.load(std::memory_order_relaxed);
-    const std::uint64_t lines     = st.serverLines.load(std::memory_order_relaxed);
-    const std::uint64_t anomalies = st.serverAnomalies.load(std::memory_order_relaxed);
-    const std::uint64_t elapsedMs = st.elapsedMs.load(std::memory_order_relaxed);
+    const phase         currentPhase = st._phase.load(std::memory_order_relaxed);
+    const std::uint64_t sent      = st._bytesSent.load(std::memory_order_relaxed);
+    const std::uint64_t total     = st._bytesTotal.load(std::memory_order_relaxed);
+    const std::uint64_t csvGot    = st._csvReceived.load(std::memory_order_relaxed);
+    const std::uint64_t csvTotal  = st._csvTotal.load(std::memory_order_relaxed);
+    const std::uint64_t lines     = st._serverLines.load(std::memory_order_relaxed);
+    const std::uint64_t anomalies = st._serverAnomalies.load(std::memory_order_relaxed);
+    const std::uint64_t elapsedMs = st._elapsedMs.load(std::memory_order_relaxed);
 
     updateRateSample(sent, elapsedMs);
 
@@ -245,23 +258,23 @@ void AppWindow::drawProgress() {
     ImGui::ProgressBar(upFrac, ImVec2(-FLT_MIN, 0.0f), overlay.data());
 
     std::uint64_t etaMs = 0;
-    if (rateBytesPerSec_ > 1.0 && total > sent) {
-        etaMs = static_cast<std::uint64_t>((static_cast<double>(total - sent) / rateBytesPerSec_) * 1000.0);
+    if (_rateBytesPerSec > 1.0 && total > sent) {
+        etaMs = static_cast<std::uint64_t>((static_cast<double>(total - sent) / _rateBytesPerSec) * 1000.0);
     }
     ImGui::Indent(110.0f);
     ImGui::TextDisabled("speed %.1f MB/s    elapsed %s    ETA %s",
-                        rateBytesPerSec_ / (1024.0 * 1024.0),
+                        _rateBytesPerSec / (1024.0 * 1024.0),
                         formatDuration(elapsedMs).c_str(),
                         (etaMs > 0 ? formatDuration(etaMs).c_str() : "--:--"));
     ImGui::Unindent(110.0f);
 
     // ---- analyze (server side has no byte counter: show an indeterminate style bar) ----
     float analyzeFrac = 0.0f;
-    if (phase == Phase::Analyzing) {
+    if (currentPhase == phase::analyzing) {
         // 0.5 Hz sweep so the user can see the server is still working.
         const double t = static_cast<double>(elapsedMs % 2000u) / 2000.0;
         analyzeFrac = static_cast<float>(t);
-    } else if (phase == Phase::Downloading || phase == Phase::Done) {
+    } else if (currentPhase == phase::downloading || currentPhase == phase::done) {
         analyzeFrac = 1.0f;
     }
     std::array<char, 160> analyzeText{};
@@ -274,9 +287,9 @@ void AppWindow::drawProgress() {
     ImGui::ProgressBar(analyzeFrac, ImVec2(-FLT_MIN, 0.0f), analyzeText.data());
 
     // ---- download ----
-    const float dlFrac = (phase == Phase::Done && csvTotal == 0) ? 1.0f : fraction(csvGot, csvTotal);
+    const float dlFrac = (currentPhase == phase::done && csvTotal == 0) ? 1.0f : fraction(csvGot, csvTotal);
     std::array<char, 128> dlText{};
-    if (csvTotal == 0 && phase != Phase::Done) {
+    if (csvTotal == 0 && currentPhase != phase::done) {
         std::snprintf(dlText.data(), dlText.size(), "idle");
     } else {
         std::snprintf(dlText.data(), dlText.size(), "%.1f%%  %s / %s",
@@ -293,8 +306,8 @@ void AppWindow::drawProgress() {
 }
 
 void AppWindow::drawResultRow(void* ownerHwnd) {
-    const Phase p    = client_.state().phase.load(std::memory_order_relaxed);
-    const bool  done = (p == Phase::Done);
+    const phase p    = _client.state()._phase.load(std::memory_order_relaxed);
+    const bool  done = (p == phase::done);
 
     ImGui::BeginDisabled(!done);
     if (ImGui::Button("Save result.csv", ImVec2(180.0f, 0.0f))) {
@@ -302,12 +315,12 @@ void AppWindow::drawResultRow(void* ownerHwnd) {
         std::string target;
         if (saveFileDialog(ownerHwnd, "result.csv", target)) {
             // The CSV is a few hundred KB at most, so this write is effectively instant.
-            if (client_.saveResultTo(target)) {
-                statusText_    = "Saved: " + target;
-                statusIsError_ = false;
+            if (_client.saveResultTo(target)) {
+                _statusText    = "Saved: " + target;
+                _statusIsError = false;
             } else {
-                statusText_    = "Failed to write: " + target;
-                statusIsError_ = true;
+                _statusText    = "Failed to write: " + target;
+                _statusIsError = true;
             }
         }
 #else
@@ -318,8 +331,8 @@ void AppWindow::drawResultRow(void* ownerHwnd) {
 
     ImGui::SameLine();
     if (done) {
-        ImGui::TextColored(phaseColor(Phase::Done), "result.csv ready (%s in memory)",
-                           formatBytes(static_cast<std::uint64_t>(client_.resultCsv().size())).c_str());
+        ImGui::TextColored(phaseColor(phase::done), "result.csv ready (%s in memory)",
+                           formatBytes(static_cast<std::uint64_t>(_client.resultCsv().size())).c_str());
     } else {
         ImGui::TextDisabled("Enabled once the server returns result.csv.");
     }
@@ -330,17 +343,17 @@ void AppWindow::drawLogPanel() {
     if (ImGui::BeginChild("##logpanel", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Border,
                           ImGuiWindowFlags_HorizontalScrollbar)) {
         // Short-lived copy: the state mutex is released before we draw anything.
-        logLines_ = client_.state().snapshotLog();
+        _logLines = _client.state().snapshotLog();
 
         ImGuiListClipper clipper;
-        clipper.Begin(static_cast<int>(logLines_.size()));
+        clipper.Begin(static_cast<int>(_logLines.size()));
         while (clipper.Step()) {
             for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
-                ImGui::TextUnformatted(logLines_[static_cast<std::size_t>(i)].c_str());
+                ImGui::TextUnformatted(_logLines[static_cast<std::size_t>(i)].c_str());
             }
         }
 
-        if (autoScroll_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0f) {
+        if (_autoScroll && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0f) {
             ImGui::SetScrollHereY(1.0f);
         }
     }
@@ -350,41 +363,41 @@ void AppWindow::drawLogPanel() {
 // ---------------------------------------------------------------------------
 
 void AppWindow::startTransfer() {
-    TransferConfig cfg;
-    cfg.host     = std::string(host_.data());
-    cfg.port     = static_cast<std::uint16_t>(port_);
-    cfg.filePath = std::string(filePath_.data());
+    transfer_config cfg;
+    cfg.host     = std::string(_host.data());
+    cfg.port     = static_cast<std::uint16_t>(_port);
+    cfg.filePath = std::string(_filePath.data());
 
-    rateBytesPerSec_ = 0.0;
-    lastSampleMs_    = 0;
-    lastSampleBytes_ = 0;
+    _rateBytesPerSec = 0.0;
+    _lastSampleMs    = 0;
+    _lastSampleBytes = 0;
 
-    if (client_.start(cfg)) {
-        statusText_    = "Transfer started.";
-        statusIsError_ = false;
+    if (_client.start(cfg)) {
+        _statusText    = "Transfer started.";
+        _statusIsError = false;
     } else {
-        statusText_    = "A transfer is already running.";
-        statusIsError_ = true;
+        _statusText    = "A transfer is already running.";
+        _statusIsError = true;
     }
 }
 
 void AppWindow::updateRateSample(std::uint64_t sentBytes, std::uint64_t elapsedMs) {
-    if (elapsedMs < lastSampleMs_ || sentBytes < lastSampleBytes_) {
+    if (elapsedMs < _lastSampleMs || sentBytes < _lastSampleBytes) {
         // A fresh transfer just started: reset the estimator.
-        lastSampleMs_    = elapsedMs;
-        lastSampleBytes_ = sentBytes;
-        rateBytesPerSec_ = 0.0;
+        _lastSampleMs    = elapsedMs;
+        _lastSampleBytes = sentBytes;
+        _rateBytesPerSec = 0.0;
         return;
     }
-    const std::uint64_t dMs = elapsedMs - lastSampleMs_;
+    const std::uint64_t dMs = elapsedMs - _lastSampleMs;
     if (dMs < 250u) return; // sample at ~4 Hz, independent of the 60 fps render rate
 
-    const double instant = static_cast<double>(sentBytes - lastSampleBytes_) * 1000.0 /
+    const double instant = static_cast<double>(sentBytes - _lastSampleBytes) * 1000.0 /
                            static_cast<double>(dMs);
-    rateBytesPerSec_ = (rateBytesPerSec_ <= 0.0) ? instant
-                                                 : (rateBytesPerSec_ * 0.7 + instant * 0.3);
-    lastSampleMs_    = elapsedMs;
-    lastSampleBytes_ = sentBytes;
+    _rateBytesPerSec = (_rateBytesPerSec <= 0.0) ? instant
+                                                 : (_rateBytesPerSec * 0.7 + instant * 0.3);
+    _lastSampleMs    = elapsedMs;
+    _lastSampleBytes = sentBytes;
 }
 
 } // namespace ui

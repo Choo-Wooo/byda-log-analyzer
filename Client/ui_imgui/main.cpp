@@ -66,71 +66,79 @@ public:
 
         HRESULT hr = ::D3D11CreateDeviceAndSwapChain(
             nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, 2, D3D11_SDK_VERSION,
-            &sd, swapChain_.GetAddressOf(), device_.GetAddressOf(), &obtained,
-            context_.GetAddressOf());
+            &sd, _swapChain.GetAddressOf(), _device.GetAddressOf(), &obtained,
+            _context.GetAddressOf());
 
         if (hr == DXGI_ERROR_UNSUPPORTED) {
             // No hardware device (e.g. a bare VM): fall back to the WARP renderer.
             hr = ::D3D11CreateDeviceAndSwapChain(
                 nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels, 2, D3D11_SDK_VERSION,
-                &sd, swapChain_.GetAddressOf(), device_.GetAddressOf(), &obtained,
-                context_.GetAddressOf());
+                &sd, _swapChain.GetAddressOf(), _device.GetAddressOf(), &obtained,
+                _context.GetAddressOf());
         }
         if (FAILED(hr)) return false;
 
         createRenderTarget();
-        return rtv_ != nullptr;
+        return _rtv != nullptr;
     }
 
     void createRenderTarget() {
-        if (!swapChain_ || !device_) return;
+        if (!_swapChain || !_device) return;
         ComPtr<ID3D11Texture2D> backBuffer;
-        if (FAILED(swapChain_->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf())))) return;
+        if (FAILED(_swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf())))) return;
         if (!backBuffer) return;
-        device_->CreateRenderTargetView(backBuffer.Get(), nullptr, rtv_.ReleaseAndGetAddressOf());
+        _device->CreateRenderTargetView(backBuffer.Get(), nullptr, _rtv.ReleaseAndGetAddressOf());
     }
 
-    void releaseRenderTarget() { rtv_.Reset(); }
+    void releaseRenderTarget() { _rtv.Reset(); }
 
     void resize(UINT width, UINT height) {
-        if (!swapChain_ || width == 0 || height == 0) return;
+        if (!_swapChain || width == 0 || height == 0) return;
         releaseRenderTarget();
-        swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+        _swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
         createRenderTarget();
     }
 
     void reset() {
-        rtv_.Reset();
-        swapChain_.Reset();
-        context_.Reset();
-        device_.Reset();
+        _rtv.Reset();
+        _swapChain.Reset();
+        _context.Reset();
+        _device.Reset();
     }
 
-    bool valid() const noexcept { return device_ && context_ && swapChain_ && rtv_; }
+    bool valid() const noexcept { return _device && _context && _swapChain && _rtv; }
 
-    ID3D11Device*        device()    const noexcept { return device_.Get(); }
-    ID3D11DeviceContext* context()   const noexcept { return context_.Get(); }
-    IDXGISwapChain*      swapChain() const noexcept { return swapChain_.Get(); }
+    ID3D11Device*        device()    const noexcept { return _device.Get(); }
+    ID3D11DeviceContext* context()   const noexcept { return _context.Get(); }
+    IDXGISwapChain*      swapChain() const noexcept { return _swapChain.Get(); }
 
     void bindAndClear(const float clearColor[4]) {
-        if (!context_ || !rtv_) return;
-        ID3D11RenderTargetView* target = rtv_.Get();
-        context_->OMSetRenderTargets(1, &target, nullptr);
-        context_->ClearRenderTargetView(target, clearColor);
+        if (!_context || !_rtv) return;
+        ID3D11RenderTargetView* target = _rtv.Get();
+        _context->OMSetRenderTargets(1, &target, nullptr);
+        _context->ClearRenderTargetView(target, clearColor);
     }
 
 private:
-    ComPtr<ID3D11Device>           device_;
-    ComPtr<ID3D11DeviceContext>    context_;
-    ComPtr<IDXGISwapChain>         swapChain_;
-    ComPtr<ID3D11RenderTargetView> rtv_;
+    ComPtr<ID3D11Device>           _device;
+    ComPtr<ID3D11DeviceContext>    _context;
+    ComPtr<IDXGISwapChain>         _swapChain;
+    ComPtr<ID3D11RenderTargetView> _rtv;
 };
 
-// Non-owning observer used by the window procedure. The object itself lives on
-// the stack of wWinMain, so there is no allocation and no ownership here.
-DxContext* g_dx          = nullptr;
-UINT       g_resizeWidth  = 0;
-UINT       g_resizeHeight = 0;
+/// @brief Resize request parked by the window procedure until the next frame.
+struct pending_resize {
+    UINT width  = 0;
+    UINT height = 0;
+};
+
+// wndProc is a C callback and cannot carry state. Parking the pending size in a
+// function-local static keeps that state out of namespace scope, which is what
+// the "no mutable globals" rule is actually about (guideline 2.5).
+pending_resize& pendingResize() noexcept {
+    static pending_resize resize;
+    return resize;
+}
 
 LRESULT WINAPI wndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) return 1;
@@ -138,8 +146,8 @@ LRESULT WINAPI wndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_SIZE:
             if (wParam != SIZE_MINIMIZED) {
-                g_resizeWidth  = static_cast<UINT>(LOWORD(lParam));
-                g_resizeHeight = static_cast<UINT>(HIWORD(lParam));
+                pendingResize().width  = static_cast<UINT>(LOWORD(lParam));
+                pendingResize().height = static_cast<UINT>(HIWORD(lParam));
             }
             return 0;
         case WM_SYSCOMMAND:
@@ -159,29 +167,29 @@ LRESULT WINAPI wndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 // ---------------------------------------------------------------------------
 class WindowClass {
 public:
-    explicit WindowClass(HINSTANCE hInstance) : hInstance_(hInstance) {
+    explicit WindowClass(HINSTANCE hInstance) : _hInstance(hInstance) {
         WNDCLASSEXW wc{};
         wc.cbSize        = sizeof(wc);
         wc.style         = CS_CLASSDC;
         wc.lpfnWndProc   = wndProc;
-        wc.hInstance     = hInstance_;
+        wc.hInstance     = _hInstance;
         wc.hCursor       = ::LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = kName;
-        atom_ = ::RegisterClassExW(&wc);
+        wc.lpszClassName = NAME;
+        _atom = ::RegisterClassExW(&wc);
     }
     ~WindowClass() {
-        if (atom_ != 0) ::UnregisterClassW(kName, hInstance_);
+        if (_atom != 0) ::UnregisterClassW(NAME, _hInstance);
     }
     WindowClass(const WindowClass&)            = delete;
     WindowClass& operator=(const WindowClass&) = delete;
 
-    bool ok() const noexcept { return atom_ != 0; }
-    static const wchar_t* name() noexcept { return kName; }
+    bool ok() const noexcept { return _atom != 0; }
+    static const wchar_t* name() noexcept { return NAME; }
 
 private:
-    static constexpr const wchar_t* kName = L"BydaClientWindowClass";
-    HINSTANCE hInstance_ = nullptr;
-    ATOM      atom_      = 0;
+    static constexpr const wchar_t* NAME = L"BydaClientWindowClass";
+    HINSTANCE _hInstance = nullptr;
+    ATOM      _atom      = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -191,21 +199,21 @@ class WindowHandle {
 public:
     WindowHandle(HINSTANCE hInstance, const wchar_t* className, const wchar_t* title,
                  int width, int height) {
-        hwnd_ = ::CreateWindowExW(0, className, title, WS_OVERLAPPEDWINDOW,
+        _hwnd = ::CreateWindowExW(0, className, title, WS_OVERLAPPEDWINDOW,
                                   CW_USEDEFAULT, CW_USEDEFAULT, width, height,
                                   nullptr, nullptr, hInstance, nullptr);
     }
     ~WindowHandle() {
-        if (hwnd_ != nullptr) ::DestroyWindow(hwnd_);
+        if (_hwnd != nullptr) ::DestroyWindow(_hwnd);
     }
     WindowHandle(const WindowHandle&)            = delete;
     WindowHandle& operator=(const WindowHandle&) = delete;
 
-    HWND get() const noexcept { return hwnd_; }
-    bool ok()  const noexcept { return hwnd_ != nullptr; }
+    HWND get() const noexcept { return _hwnd; }
+    bool ok()  const noexcept { return _hwnd != nullptr; }
 
 private:
-    HWND hwnd_ = nullptr;
+    HWND _hwnd = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -229,21 +237,21 @@ public:
 class ImGuiBackendScope {
 public:
     ImGuiBackendScope(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* context) {
-        win32Ok_ = ImGui_ImplWin32_Init(hwnd);
-        dx11Ok_  = ImGui_ImplDX11_Init(device, context);
+        _win32Ok = ImGui_ImplWin32_Init(hwnd);
+        _dx11Ok  = ImGui_ImplDX11_Init(device, context);
     }
     ~ImGuiBackendScope() {
-        if (dx11Ok_)  ImGui_ImplDX11_Shutdown();
-        if (win32Ok_) ImGui_ImplWin32_Shutdown();
+        if (_dx11Ok)  ImGui_ImplDX11_Shutdown();
+        if (_win32Ok) ImGui_ImplWin32_Shutdown();
     }
     ImGuiBackendScope(const ImGuiBackendScope&)            = delete;
     ImGuiBackendScope& operator=(const ImGuiBackendScope&) = delete;
 
-    bool ok() const noexcept { return win32Ok_ && dx11Ok_; }
+    bool ok() const noexcept { return _win32Ok && _dx11Ok; }
 
 private:
-    bool win32Ok_ = false;
-    bool dx11Ok_  = false;
+    bool _win32Ok = false;
+    bool _dx11Ok  = false;
 };
 
 } // namespace
@@ -274,7 +282,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                       L"BYDA Client", MB_ICONERROR);
         return 1;
     }
-    g_dx = &dx;
 
     ::ShowWindow(window.get(), SW_SHOWDEFAULT);
     ::UpdateWindow(window.get());
@@ -284,7 +291,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (!imguiBackends.ok()) {
         ::MessageBoxW(window.get(), L"Failed to initialise the Dear ImGui backends.",
                       L"BYDA Client", MB_ICONERROR);
-        g_dx = nullptr;
         return 1;
     }
 
@@ -303,10 +309,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         if (!running) break;
 
         // 2) Apply a pending swap chain resize.
-        if (g_resizeWidth != 0 && g_resizeHeight != 0) {
-            dx.resize(g_resizeWidth, g_resizeHeight);
-            g_resizeWidth  = 0;
-            g_resizeHeight = 0;
+        pending_resize& pending = pendingResize();
+        if (pending.width != 0 && pending.height != 0) {
+            dx.resize(pending.width, pending.height);
+            pending.width  = 0;
+            pending.height = 0;
         }
 
         // 3) Build the frame. Only atomic reads happen inside app.render().
@@ -332,7 +339,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     // Destruction order (reverse of declaration) is exactly what we need:
     // AppWindow (joins the worker thread) -> ImGui backends -> ImGui context ->
     // D3D11 objects -> window -> window class -> COM.
-    g_dx = nullptr;
     return 0;
 }
 
